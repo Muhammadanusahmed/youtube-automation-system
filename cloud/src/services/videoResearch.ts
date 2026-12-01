@@ -254,8 +254,10 @@ async function fetchCaptionTracksWith(videoId: string, player: PlayerClient): Pr
     throw new TranscriptError("BLOCKED", `YouTube refused this transcript request (${reason.slice(0, 120)}).`);
   }
   if (status && status !== "OK") {
-    // Embedded clients are refused for videos that disallow embedding; another client may still work.
-    throw new TranscriptError(status === "UNPLAYABLE" ? "BLOCKED" : "UNAVAILABLE", reason || "Video unavailable or private.");
+    // From a server IP, YouTube often answers "This video is unavailable" to one client for a video that
+    // is public (the Data API still lists it). Treat every non-OK answer as a refusal of this client, so
+    // the next client and then the Gemini fallback get a turn. Truly private videos fail there with a clear message.
+    throw new TranscriptError("BLOCKED", reason || "Video unavailable or private.");
   }
   const tracks = body.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   if (!tracks?.length) throw new TranscriptError("DISABLED", "This video has no captions.");
