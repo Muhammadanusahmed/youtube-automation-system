@@ -1,3 +1,14 @@
+# Studio Login: 
+Studio URL:
+https://youtube-automation-system-cloud.vercel.app
+
+Studio password:
+DST64uWjw4yy
+
+# ignore files:
+google cloude Client ID.txt
+google cloude Client Secret.txt
+
 # Dependencies
 node_modules/
 npm-debug.log*
@@ -20,6 +31,7 @@ config/*.pem
 *.crt
 
 # Database
+data/
 data/*.db
 data/*.sqlite
 data/*.db-journal
