@@ -85,8 +85,15 @@ const assTime = (s: number) => {
   return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`;
 };
 
-/** Bold, outlined captions in the lower third, timed relative to the clip's start. */
-export function buildAss(captions: CaptionLine[], clipStart: number, clipEnd: number): string {
+/** The headline shown across the top for the whole clip: our framing of the moment. */
+export function headlineText(hook: string | undefined): string | null {
+  const text = hook?.replace(/[{}\\]/g, "").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return text.length > 70 ? `${text.slice(0, 67).trimEnd()}...` : text;
+}
+
+/** Bold, outlined captions in the lower third, timed relative to the clip's start, plus an optional top headline. */
+export function buildAss(captions: CaptionLine[], clipStart: number, clipEnd: number, headline: string | null = null): string {
   const header = [
     "[Script Info]",
     "ScriptType: v4.00+",
@@ -97,6 +104,8 @@ export function buildAss(captions: CaptionLine[], clipStart: number, clipEnd: nu
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
     "Style: Default,DejaVu Sans,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,80,80,560,1",
+    // Yellow headline in a dark box near the top (Alignment 8 = top centre, BorderStyle 3 = box).
+    "Style: Headline,DejaVu Sans,64,&H0000D7FF,&H0000D7FF,&H30000000,&H30000000,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,170,1",
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -107,7 +116,21 @@ export function buildAss(captions: CaptionLine[], clipStart: number, clipEnd: nu
       const text = c.text.replace(/[{}\\]/g, "").replace(/\s+/g, " ").trim().toUpperCase();
       return `Dialogue: 0,${assTime(Math.max(0, c.start - clipStart))},${assTime(Math.min(clipEnd, c.end) - clipStart)},Default,,0,0,0,,${text}`;
     });
-  return [...header, ...lines, ""].join("\n");
+  const top = headline ? [`Dialogue: 1,${assTime(0)},${assTime(clipEnd - clipStart)},Headline,,0,0,0,,${headline.toUpperCase()}`] : [];
+  return [...header, ...top, ...lines, ""].join("\n");
+}
+
+/**
+ * Audio graph: the clip's sound, ducked to 25% while our intro voice speaks over its first
+ * seconds. Without a voice the source plays as is; without source audio the voice stands alone.
+ */
+export function audioFilter(opts: { hasSourceAudio: boolean; introSeconds: number | null; clipSeconds: number }): string | null {
+  const { hasSourceAudio, introSeconds, clipSeconds } = opts;
+  if (!introSeconds) return null;
+  const end = (Math.min(introSeconds + 0.4, clipSeconds)).toFixed(2);
+  const voice = `[1:a]adelay=200|200,aresample=48000[voice]`;
+  if (!hasSourceAudio) return `${voice};[voice]apad,atrim=0:${clipSeconds.toFixed(2)}[a]`;
+  return `${voice};[0:a]aresample=48000,volume='if(lt(t,${end}),0.25,1)':eval=frame[bed];[bed][voice]amix=inputs=2:duration=first:normalize=0[a]`;
 }
 
 /** FFmpeg filter graph that turns any source frame into 1080x1920. */
@@ -136,6 +159,21 @@ async function probe(file: string): Promise<{ width: number; height: number }> {
   const [width, height] = out.trim().split("x").map(Number);
   if (!width || !height) throw new Error("Could not read the downloaded video's size.");
   return { width, height };
+}
+
+async function hasAudio(file: string): Promise<boolean> {
+  const out = await run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file]).catch(() => "");
+  return out.trim().length > 0;
+}
+
+/** Download the intro voice; returns its length in seconds. */
+async function fetchIntro(url: string, out: string): Promise<number> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  if (!res.ok) throw new Error(`intro audio ${res.status}`);
+  await writeFile(out, new Uint8Array(await res.arrayBuffer()));
+  const seconds = Number((await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out])).trim());
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("intro audio has no duration");
+  return Math.min(seconds, 8);
 }
 
 async function downloadSection(order: ClipWorkOrder, start: number, end: number, out: string, cookiesFile?: string) {
@@ -173,26 +211,34 @@ export async function runClipJob(cfg: ClipWorkerConfig): Promise<{ done: number;
     const raw = path.join(dir, `${moment.id}.src.mp4`);
     const ass = path.join(dir, `${moment.id}.ass`);
     const final = path.join(dir, `${moment.id}.mp4`);
+    const voice = path.join(dir, `${moment.id}.intro.audio`);
     try {
       console.log(`▶ ${moment.title} (${moment.start.toFixed(1)}s-${moment.end.toFixed(1)}s)`);
       const offset = await downloadSection(order, moment.start, moment.end, raw, cfg.cookiesFile);
       const size = await probe(raw);
-      const withCaptions = order.burnCaptions && moment.captions.length > 0;
-      if (withCaptions) await writeFile(ass, buildAss(moment.captions, moment.start, moment.end));
+      const headline = headlineText(moment.hook);
+      const captions = order.burnCaptions ? moment.captions : [];
+      const withOverlay = captions.length > 0 || headline !== null;
+      if (withOverlay) await writeFile(ass, buildAss(captions, moment.start, moment.end, headline));
+      const clipSeconds = moment.end - moment.start;
+      // Our spoken intro: best effort, the clip still renders without it.
+      const intro = moment.introAudioUrl ? await fetchIntro(moment.introAudioUrl, voice).catch((e) => (console.warn(`  intro voice skipped: ${e}`), null)) : null;
+      const sound = audioFilter({ hasSourceAudio: await hasAudio(raw), introSeconds: intro, clipSeconds });
       await run("ffmpeg", [
         "-y",
         "-ss",
         (moment.start - offset).toFixed(3),
         "-i",
         raw,
+        ...(sound ? ["-i", voice] : []),
         "-t",
-        (moment.end - moment.start).toFixed(3),
+        clipSeconds.toFixed(3),
         "-filter_complex",
-        reframeFilter(order.layout, size, moment.focusX, withCaptions ? ass : undefined),
+        [reframeFilter(order.layout, size, moment.focusX, withOverlay ? ass : undefined), sound].filter(Boolean).join(";"),
         "-map",
         "[v]",
         "-map",
-        "0:a?",
+        sound ? "[a]" : "0:a?",
         "-c:v",
         "libx264",
         "-preset",
@@ -231,7 +277,7 @@ export async function runClipJob(cfg: ClipWorkerConfig): Promise<{ done: number;
       console.error(`  ✗ ${message}`);
       await send(cfg, { event: "clip-failed", momentId: moment.id, error: `${message}${hint}`.slice(0, 2000) }).catch(() => undefined);
     } finally {
-      await Promise.all([raw, ass, final].map((f) => rm(f, { force: true })));
+      await Promise.all([raw, ass, final, voice].map((f) => rm(f, { force: true })));
     }
   }
 

@@ -3,7 +3,7 @@ import { ClipJobStatus, ProjectStatus, VideoFormat } from "@/generated/prisma/en
 import { ensureCreatorSchema } from "@/lib/ensureSchema";
 import { PipelineError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
-import { createSignedUpload, publicObjectUrl, type SignedUpload } from "@/lib/storage";
+import { createSignedUpload, publicObjectUrl, uploadObject, type SignedUpload } from "@/lib/storage";
 import {
   CLIP_EVENT_TYPE,
   CLIP_WORKFLOW_FILE,
@@ -18,6 +18,7 @@ import {
 import { creditFor, requireClipPermission } from "./clipCreators";
 import { findMoments } from "./clipFinder";
 import { firstFreeSlot } from "./schedule";
+import { synthesizeSpeech } from "./ttsGenerator";
 import { dispatchRepositoryEvent } from "./renderDispatcher";
 import { getResearchVideo } from "./videoResearch";
 
@@ -110,7 +111,8 @@ export async function renderClipJob(jobId: string) {
   if (job.status === ClipJobStatus.RENDERING) throw new PipelineError("CONFLICT", "These clips are already rendering.");
   const todo = job.moments.filter((m) => m.selected && m.status !== "done");
   if (!todo.length) throw new PipelineError("CONFLICT", "Select at least one moment that hasn't been rendered yet.");
-  const moments = job.moments.map((m) => (todo.includes(m) ? { ...m, status: "pending" as const, error: null } : m));
+  const intros = await prepareIntroVoices(job.id, job.channelId, todo);
+  const moments = job.moments.map((m) => (todo.includes(m) ? { ...m, status: "pending" as const, error: null, introAudioUrl: intros.get(m.id) ?? m.introAudioUrl ?? null } : m));
   await prisma.clipJob.update({ where: { id: jobId }, data: { status: ClipJobStatus.RENDERING, moments, lastError: null, renderRunId: null } });
   try {
     await dispatchRepositoryEvent(CLIP_EVENT_TYPE, { job_id: jobId });
@@ -119,6 +121,37 @@ export async function renderClipJob(jobId: string) {
     throw error;
   }
   return { workflowFile: CLIP_WORKFLOW_FILE, count: todo.length };
+}
+
+/** Longest hook we voice: a 3-5 second intro, not a second narration. */
+const MAX_INTRO_CHARS = 140;
+const INTRO_TIMEOUT_MS = 25_000;
+
+/**
+ * Our own spoken intro for each clip: the moment's hook in the channel's voice, mixed over the
+ * clip's first seconds by the worker. It's what makes the Short ours (framing, not a bare re-upload).
+ * Best effort: a voice that fails leaves that clip without an intro.
+ */
+export async function prepareIntroVoices(
+  jobId: string,
+  channelId: string,
+  moments: Array<Pick<Moment, "id" | "hook" | "introAudioUrl">>,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const need = moments.filter((m) => !m.introAudioUrl && m.hook.trim());
+  if (!need.length) return out;
+  const channel = await prisma.channel.findUnique({ where: { id: channelId }, select: { defaultVoice: true } });
+  for (const m of need) {
+    try {
+      const text = m.hook.replace(/\s+/g, " ").trim().slice(0, MAX_INTRO_CHARS);
+      const speech = await synthesizeSpeech(text, { voice: channel?.defaultVoice, rate: "+8%", timeoutMs: INTRO_TIMEOUT_MS });
+      const ext = speech.contentType === "audio/wav" ? "wav" : "mp3";
+      out.set(m.id, await uploadObject(`clips/${jobId}/${m.id}-intro.${ext}`, speech.audio, speech.contentType));
+    } catch (error) {
+      console.warn(`Intro voice for clip ${m.id} failed`, error);
+    }
+  }
+  return out;
 }
 
 export async function deleteClipJob(jobId: string) {
@@ -166,7 +199,7 @@ export async function handleClipEvent(event: ClipEvent): Promise<ClipEventRespon
         burnCaptions: job.burnCaptions,
         moments: moments
           .filter((m) => m.status === "rendering")
-          .map(({ id, start, end, title, focusX, captions }) => ({ id, start, end, title, focusX, captions })),
+          .map(({ id, start, end, title, focusX, captions, hook, introAudioUrl }) => ({ id, start, end, title, focusX, captions, hook, introAudioUrl })),
       };
     }
     case "upload":

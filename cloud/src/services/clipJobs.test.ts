@@ -4,7 +4,7 @@ const db = vi.hoisted(() => {
   const clipJob = { findUnique: vi.fn(), update: vi.fn() };
   return {
     clipJob,
-    channel: { findUniqueOrThrow: vi.fn() },
+    channel: { findUniqueOrThrow: vi.fn(), findUnique: vi.fn(async () => ({ defaultVoice: "en-US-GuyNeural" })) },
     videoProject: { create: vi.fn() },
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ clipJob, $queryRaw: vi.fn(async () => []) })),
   };
@@ -14,7 +14,10 @@ vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("@/lib/storage", () => ({
   createSignedUpload: vi.fn(async (path: string) => ({ url: `https://signed/${path}`, method: "PUT", headers: {}, publicUrl: `https://cdn/${path}` })),
   publicObjectUrl: (path: string) => `https://cdn/${path}`,
+  uploadObject: vi.fn(async (path: string) => `https://cdn/${path}`),
 }));
+const tts = vi.hoisted(() => ({ synthesizeSpeech: vi.fn(async () => ({ audio: Buffer.from("x"), contentType: "audio/mpeg", durationSeconds: 2, wordTimings: [], voice: "v" })) }));
+vi.mock("./ttsGenerator", () => tts);
 vi.mock("./renderDispatcher", () => dispatch);
 vi.mock("@/lib/ensureSchema", () => ({ ensureCreatorSchema: vi.fn(async () => undefined) }));
 vi.mock("./youtube", () => ({ getChannelAccessToken: vi.fn() }));
@@ -101,4 +104,24 @@ it("clip-done puts a daily auto-clip into the channel's next free slot", async (
   const data = db.videoProject.create.mock.calls[0][0].data as { scheduledFor: Date | null };
   expect(data.scheduledFor).toBeInstanceOf(Date);
   expect(data.scheduledFor!.getUTCHours()).toBe(17);
+});
+
+it("render voices each clip's hook as an intro, and still renders when a voice fails", async () => {
+  row.status = "REVIEW";
+  row.moments = [moment("a"), moment("c", { hook: "second" })];
+  tts.synthesizeSpeech.mockImplementationOnce(async () => {
+    throw new Error("edge-tts 403");
+  });
+  await renderClipJob(JOB);
+  const moments = row.moments as Array<{ id: string; introAudioUrl?: string | null }>;
+  expect(moments.find((m) => m.id === "a")!.introAudioUrl ?? null).toBeNull();
+  expect(moments.find((m) => m.id === "c")!.introAudioUrl).toBe(`https://cdn/clips/${JOB}/c-intro.mp3`);
+  expect(tts.synthesizeSpeech).toHaveBeenCalledWith("second", expect.objectContaining({ voice: "en-US-GuyNeural" }));
+  expect(dispatch.dispatchRepositoryEvent).toHaveBeenCalled();
+});
+
+it("started hands the worker each clip's hook and intro voice", async () => {
+  row.moments = [moment("a", { introAudioUrl: "https://cdn/i.mp3" })];
+  const order = (await handleClipEvent({ event: "started", ...ids })) as { moments: Array<{ hook?: string; introAudioUrl?: string | null }> };
+  expect(order.moments[0]).toMatchObject({ hook: "hook", introAudioUrl: "https://cdn/i.mp3" });
 });

@@ -30,6 +30,8 @@ export const MomentSchema = z.object({
   videoUrl: z.string().nullish(),
   projectId: z.string().nullish(),
   error: z.string().nullish(),
+  // Our own spoken intro over the clip's first seconds (the hook, in the channel's voice).
+  introAudioUrl: z.string().nullish(),
 });
 export type Moment = z.infer<typeof MomentSchema>;
 
@@ -44,7 +46,7 @@ export interface ClipWorkOrder {
   sourceUrl: string;
   layout: ClipLayout;
   burnCaptions: boolean;
-  moments: Array<Pick<Moment, "id" | "start" | "end" | "title" | "focusX" | "captions">>;
+  moments: Array<Pick<Moment, "id" | "start" | "end" | "title" | "focusX" | "captions"> & { hook?: string; introAudioUrl?: string | null }>;
 }
 
 const ids = { jobId: z.string().regex(/^[a-z0-9]{20,40}$/), runId: z.string().min(1).max(40) };
