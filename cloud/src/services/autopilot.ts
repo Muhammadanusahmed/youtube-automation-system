@@ -13,6 +13,7 @@ import { pollMuapiClips } from "./muapi";
 import { runOfficer } from "./officer";
 import { rescheduleOverdue } from "./overdue";
 import { autoTrashStale } from "./stuck";
+import { recordAutopilotHeartbeat, runHealthCheck } from "./healthAlerts";
 import { autoClipStep } from "./clipAutopilot";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
@@ -347,6 +348,9 @@ async function flowQueueLine(now: Date): Promise<string | null> {
 
 export async function autopilotTick(now: Date = new Date()): Promise<TickResult> {
   officerError = null;
+  // Proof of life for the health check, and an hourly check that emails new problems. Never blocks a step.
+  await recordAutopilotHeartbeat(now).catch((error) => console.error("Heartbeat failed", error));
+  await runHealthCheck(now).catch((error) => console.error("Health check failed", error));
   const result = await tick(now);
   // Idle runs report the Flow queue, so a stuck clip and its reason show in the run's log.
   if (result.action === "idle") {

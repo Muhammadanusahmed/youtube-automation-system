@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { toActionResult, type ActionResult } from "@/lib/action";
 import { requireOperator } from "@/lib/auth";
+import { sendTestAlert } from "@/services/healthAlerts";
 import { retryStuckVideo, trashStuckVideo } from "@/services/stuck";
 
 const Id = z.string().min(1);
@@ -48,4 +49,14 @@ export async function bulkStuckAction(projectIds: string[], mode: "retry" | "tra
   });
   refresh();
   return result;
+}
+
+/** Email a test alert (with today's problems), to check RESEND_API_KEY and ALERT_EMAIL. */
+export async function testAlertEmailAction(): Promise<ActionResult<{ message: string }>> {
+  await requireOperator();
+  return toActionResult(async () => {
+    const result = await sendTestAlert();
+    if (!result.sent) throw new Error(`Email nahi gaya: ${result.error ?? "unknown error"}`);
+    return { message: `Test email bhej di${result.problems.length ? ` (${result.problems.length} masle shamil)` : ""}. Inbox aur spam dono dekhein.` };
+  });
 }
