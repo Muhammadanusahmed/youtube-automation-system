@@ -146,6 +146,7 @@ model Channel {
   projects VideoProject[]
   labReports LabReport[]
   clipJobs ClipJob[]
+  clipCreators ClipCreator[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -322,10 +323,42 @@ model ClipJob {
   momentSource    String        @default("transcript") // "transcript" or "video" (Gemini watched it)
   renderRunId     String?
   lastError       String?       @db.Text
+  // The approved creator whose video this is (see ClipCreator); null for the operator's own videos.
+  creatorId       String?
+  creator         ClipCreator?  @relation(fields: [creatorId], references: [id], onDelete: SetNull)
+  // Started by the daily clip autopilot rather than by hand.
+  autoCreated     Boolean       @default(false)
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
   @@index([channelId, createdAt])
+}
+
+/// A creator whose videos a channel may clip, with the record of their permission. The studio only
+/// clips other people's videos when their channel is on this list and active.
+model ClipCreator {
+  id               String    @id @default(cuid())
+  channelId        String // our channel that posts the clips
+  channel          Channel   @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  youtubeChannelId String // the creator's UC... id
+  name             String
+  url              String
+  // Where the permission is: a link to their comment/post/email, a screenshot URL, or a note.
+  permissionProof  String    @db.Text
+  permissionDate   DateTime?
+  // Their conditions, e.g. "credit in the description and pinned comment, no music re-use".
+  terms            String?   @db.Text
+  // Credit line added to every clip's description; empty = the default credit.
+  creditLine       String?
+  active           Boolean   @default(true)
+  // Daily clip autopilot: pick moments from their new uploads automatically.
+  autoClip         Boolean   @default(false)
+  lastCheckedAt    DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  clipJobs         ClipJob[]
+
+  @@unique([channelId, youtubeChannelId])
 }
 
 /// Something the Growth Lab mastermind needs the operator for (YouTube allows no API for it, or it

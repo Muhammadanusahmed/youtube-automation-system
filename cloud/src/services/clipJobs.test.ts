@@ -16,7 +16,7 @@ vi.mock("@/lib/storage", () => ({
   publicObjectUrl: (path: string) => `https://cdn/${path}`,
 }));
 vi.mock("./renderDispatcher", () => dispatch);
-vi.mock("@/lib/ensureSchema", () => ({ ensureClipSchema: vi.fn(async () => undefined) }));
+vi.mock("@/lib/ensureSchema", () => ({ ensureCreatorSchema: vi.fn(async () => undefined) }));
 vi.mock("./youtube", () => ({ getChannelAccessToken: vi.fn() }));
 
 const { handleClipEvent, renderClipJob } = await import("./clipJobs");
@@ -83,4 +83,12 @@ describe("renderClipJob", () => {
     await expect(renderClipJob(JOB)).rejects.toThrow(/401/);
     expect(row).toMatchObject({ status: "REVIEW", lastError: "GitHub dispatch failed with 401" });
   });
+});
+
+it("clip-done credits an approved creator in the description", async () => {
+  row.creator = { name: "GTA Guy", url: "https://www.youtube.com/@gtaguy", creditLine: null };
+  await handleClipEvent({ event: "clip-done", ...ids, momentId: "a", bytes: 123 });
+  const description = db.videoProject.create.mock.calls[0][0].data.description as string;
+  expect(description).toContain("From the full video: https://youtu.be/dQw4w9WgXcQ?t=10");
+  expect(description).toContain("Credit: GTA Guy (https://www.youtube.com/@gtaguy). Clipped with the creator's permission.");
 });

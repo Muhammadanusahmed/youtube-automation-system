@@ -18,9 +18,14 @@ export default async function ClipsPage() {
         title="Clips"
         description="Long videos turned into Shorts: Gemini finds the best moments, you pick them, GitHub Actions cuts them to 9:16 with captions."
         actions={
-          <Link href="/research" className={buttonVariants()}>
-            Clip a new video
-          </Link>
+          <>
+            <Link href="/clips/creators" className={buttonVariants({ variant: "outline" })}>
+              Creators
+            </Link>
+            <Link href="/research" className={buttonVariants()}>
+              Clip a new video
+            </Link>
+          </>
         }
       />
       {jobs.length === 0 ? (
@@ -42,7 +47,9 @@ export default async function ClipsPage() {
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-medium">{job.sourceTitle}</div>
                       <div className="text-xs text-muted-foreground">
-                        {job.channel.name} · {list.length} moments · {done} clipped · {job.createdAt.toLocaleDateString()}
+                        {job.channel.name}
+                        {job.creator ? ` · from ${job.creator.name}` : ""}
+                        {job.autoCreated ? " · auto" : ""} · {list.length} moments · {done} clipped · {job.createdAt.toLocaleDateString()}
                       </div>
                     </div>
                     <Badge variant={job.status === "FAILED" ? "destructive" : "secondary"}>{job.status.toLowerCase()}</Badge>

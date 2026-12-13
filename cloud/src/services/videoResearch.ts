@@ -43,6 +43,8 @@ export interface ResearchVideo {
   id: string;
   title: string;
   channel: string;
+  /** The uploader's YouTube channel id (UC...), when YouTube reports it. */
+  channelId: string | null;
   publishedAt: string | null;
   durationSeconds: number | null;
   thumbnail: string | null;
@@ -90,7 +92,7 @@ async function ytGet<T>(path: string, params: Record<string, string>, token: str
 
 interface ApiVideo {
   id: string;
-  snippet?: { title?: string; channelTitle?: string; publishedAt?: string; description?: string; tags?: string[]; thumbnails?: Record<string, { url?: string }> };
+  snippet?: { title?: string; channelTitle?: string; channelId?: string; publishedAt?: string; description?: string; tags?: string[]; thumbnails?: Record<string, { url?: string }> };
   contentDetails?: { duration?: string };
   statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
 }
@@ -103,6 +105,7 @@ function toResearchVideo(v: ApiVideo): ResearchVideo {
     id: v.id,
     title: v.snippet?.title ?? "Untitled",
     channel: v.snippet?.channelTitle ?? "",
+    channelId: v.snippet?.channelId ?? null,
     publishedAt: v.snippet?.publishedAt ?? null,
     durationSeconds: parseIsoDuration(v.contentDetails?.duration),
     thumbnail: (t.maxres ?? t.high ?? t.medium ?? t.default)?.url ?? null,
@@ -131,6 +134,71 @@ export async function getResearchVideo(videoId: string): Promise<ResearchVideo> 
   const [video] = await fetchVideos([videoId], await researchToken());
   if (!video) throw new PipelineError("NOT_FOUND", "Video not found, or it is private.");
   return video;
+}
+
+export interface YouTubeChannelInfo {
+  id: string;
+  title: string;
+  handle: string | null;
+  url: string;
+}
+
+const CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
+
+/**
+ * A creator's channel from a channel link (/channel/UC..., /@handle), a bare @handle or UC id,
+ * or any of their video links. 1-2 quota units.
+ */
+export async function resolveYouTubeChannel(input: string): Promise<YouTubeChannelInfo> {
+  const raw = input.trim();
+  const token = await researchToken();
+  let params: Record<string, string> | null = null;
+  if (CHANNEL_ID.test(raw)) params = { id: raw };
+  else if (/^@[\w.-]{3,}$/.test(raw)) params = { forHandle: raw };
+  else {
+    let url: URL | null = null;
+    try {
+      url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    } catch {
+      url = null;
+    }
+    const path = url?.pathname ?? "";
+    const byId = path.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/);
+    const byHandle = path.match(/^\/(@[\w.-]{3,})/);
+    if (byId) params = { id: byId[1] };
+    else if (byHandle) params = { forHandle: decodeURIComponent(byHandle[1]) };
+    else {
+      const parsed = parseYouTubeUrl(raw); // a video link: its uploader
+      if (parsed.kind !== "video") throw new PipelineError("CONFLICT", "Paste the creator's channel link, @handle or one of their video links.");
+      const [video] = await fetchVideos([parsed.videoId], token);
+      if (!video?.channelId) throw new PipelineError("NOT_FOUND", "Couldn't find that video's channel.");
+      params = { id: video.channelId };
+    }
+  }
+  const body = await ytGet<{ items?: Array<{ id?: string; snippet?: { title?: string; customUrl?: string } }> }>("channels", { part: "snippet", ...params }, token);
+  const item = body.items?.[0];
+  if (!item?.id) throw new PipelineError("NOT_FOUND", "YouTube has no channel at that link.");
+  const handle = item.snippet?.customUrl ?? null;
+  return {
+    id: item.id,
+    title: item.snippet?.title ?? "Untitled channel",
+    handle,
+    url: handle ? `https://www.youtube.com/${handle.startsWith("@") ? handle : `@${handle}`}` : `https://www.youtube.com/channel/${item.id}`,
+  };
+}
+
+/** A channel's newest uploads with durations and stats, newest first (2 quota units). */
+export async function listChannelUploads(channelId: string, limit = 15): Promise<ResearchVideo[]> {
+  if (!CHANNEL_ID.test(channelId)) throw new PipelineError("CONFLICT", `Not a channel id: ${channelId}`);
+  const token = await researchToken();
+  const page = await ytGet<{ items?: Array<{ contentDetails?: { videoId?: string } }> }>(
+    "playlistItems",
+    { part: "contentDetails", playlistId: `UU${channelId.slice(2)}`, maxResults: String(Math.min(50, limit)) },
+    token,
+  );
+  const ids = (page.items ?? []).map((i) => i.contentDetails?.videoId).filter((id): id is string => Boolean(id));
+  const videos = ids.length ? await fetchVideos(ids, token) : [];
+  return videos.sort((a, b) => Date.parse(b.publishedAt ?? "0") - Date.parse(a.publishedAt ?? "0"));
 }
 
 /** Playlist details and up to `limit` of its videos (1 quota unit per 50 videos). */

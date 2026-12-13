@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ClipJobStatus, ProjectStatus, VideoFormat } from "@/generated/prisma/enums";
-import { ensureClipSchema } from "@/lib/ensureSchema";
+import { ensureCreatorSchema } from "@/lib/ensureSchema";
 import { PipelineError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { createSignedUpload, publicObjectUrl, type SignedUpload } from "@/lib/storage";
@@ -15,6 +15,7 @@ import {
   type ClipWorkOrder,
   type Moment,
 } from "./clipContract";
+import { creditFor, requireClipPermission } from "./clipCreators";
 import { findMoments } from "./clipFinder";
 import { dispatchRepositoryEvent } from "./renderDispatcher";
 import { getResearchVideo } from "./videoResearch";
@@ -30,15 +31,17 @@ export const NewClipJobSchema = z.object({
 });
 
 /** Look up the video, have Gemini pick its best moments, and store them for review. */
-export async function createClipJob(raw: z.input<typeof NewClipJobSchema>) {
+export async function createClipJob(raw: z.input<typeof NewClipJobSchema>, options: { autoCreated?: boolean } = {}) {
   const input = NewClipJobSchema.parse(raw);
-  await ensureClipSchema();
+  await ensureCreatorSchema();
   const channel = await prisma.channel.findUnique({ where: { id: input.channelId }, select: { id: true } });
   if (!channel) throw new PipelineError("NOT_FOUND", "Channel not found.");
   const video = await getResearchVideo(input.videoId);
   if (video.durationSeconds !== null && video.durationSeconds < 60) {
     throw new PipelineError("CONFLICT", "This video is already short; clipping works on videos longer than a minute.");
   }
+  // Someone else's video only with their recorded permission (Clips → Creators).
+  const creator = await requireClipPermission(channel.id, video);
   const found = await findMoments({
     videoId: video.id,
     title: video.title,
@@ -56,18 +59,20 @@ export async function createClipJob(raw: z.input<typeof NewClipJobSchema>) {
       momentSource: found.source,
       layout: input.layout,
       burnCaptions: input.burnCaptions,
+      creatorId: creator?.id ?? null,
+      autoCreated: options.autoCreated ?? false,
     },
   });
 }
 
 export async function listClipJobs() {
-  await ensureClipSchema();
-  return prisma.clipJob.findMany({ orderBy: { createdAt: "desc" }, take: 50, include: { channel: { select: { name: true } } } });
+  await ensureCreatorSchema();
+  return prisma.clipJob.findMany({ orderBy: { createdAt: "desc" }, take: 50, include: { channel: { select: { name: true } }, creator: { select: { name: true } } } });
 }
 
 export async function getClipJob(id: string) {
-  await ensureClipSchema();
-  const job = await prisma.clipJob.findUnique({ where: { id }, include: { channel: { select: { id: true, name: true } } } });
+  await ensureCreatorSchema();
+  const job = await prisma.clipJob.findUnique({ where: { id }, include: { channel: { select: { id: true, name: true } }, creator: true } });
   if (!job) throw new PipelineError("NOT_FOUND", "Clip job not found.");
   return { ...job, moments: MomentsSchema.parse(job.moments) };
 }
@@ -176,7 +181,7 @@ export async function handleClipEvent(event: ClipEvent): Promise<ClipEventRespon
           status: ProjectStatus.RENDERED,
           format: VideoFormat.SHORT,
           title: moment.title,
-          description: `${moment.hook}\n\nFrom the full video: ${source}`,
+          description: [moment.hook, `From the full video: ${source}`, job.creator ? creditFor(job.creator) : null].filter(Boolean).join("\n\n"),
           tags: [],
           privacy: channel.defaultPrivacy,
           renderedVideoUrl: publicUrl,

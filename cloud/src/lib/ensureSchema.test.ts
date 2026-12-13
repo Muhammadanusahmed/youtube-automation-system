@@ -60,3 +60,29 @@ describe("Clips self-migration", () => {
     expect(executed[0]).toMatch(/^CREATE TABLE/);
   });
 });
+
+describe("Clip creators self-migration", async () => {
+  const { CLIP_CREATORS_SQL, CLIP_CREATORS_CHECKSUM } = await import("./clipCreatorsSql");
+  const { CLIP_CREATORS_MIGRATION, applyClipCreatorsMigration } = await import("./ensureSchema");
+  const sql = readFileSync(path.join(__dirname, "../../prisma/migrations", CLIP_CREATORS_MIGRATION, "migration.sql"), "utf8");
+
+  it("carries the migration file verbatim with Prisma's checksum", () => {
+    expect(CLIP_CREATORS_SQL).toBe(sql);
+    expect(CLIP_CREATORS_CHECKSUM).toBe(createHash("sha256").update(sql).digest("hex"));
+  });
+
+  it("creates the table once, one statement per call, and records the migration", async () => {
+    const executed: string[] = [];
+    const db = {
+      $queryRawUnsafe: vi.fn(async (q: string) => (q.includes('"ClipCreator"') ? [{ exists: false }] : [{ tracked: true }])),
+      $executeRawUnsafe: vi.fn(async (q: string) => {
+        executed.push(q);
+        return 0;
+      }),
+    };
+    expect(await applyClipCreatorsMigration(sql, CLIP_CREATORS_CHECKSUM, db as never)).toBe(true);
+    expect(executed.some((q) => q.startsWith('CREATE TABLE IF NOT EXISTS "ClipCreator"'))).toBe(true);
+    expect(executed.every((q) => !q.trim().includes(";\n"))).toBe(true);
+    expect(executed.at(-1)).toContain("_prisma_migrations");
+  });
+});

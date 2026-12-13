@@ -81,3 +81,50 @@ export function ensureClipSchema(): Promise<unknown> {
   });
   return ready;
 }
+
+// ── Clip creators (approved channels and their permission) ───────────────────
+
+export const CLIP_CREATORS_MIGRATION = "20261213190000_clip_creators";
+
+/** Every statement is idempotent, so running them on a database that already has them is harmless. */
+export function migrationStatements(sql: string): string[] {
+  return sql
+    .split("\n")
+    .filter((l) => !l.startsWith("--"))
+    .join("\n")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export async function applyClipCreatorsMigration(sql: string, checksum: string, db: Db = prisma): Promise<boolean> {
+  const [{ exists }] = await db.$queryRawUnsafe<Array<{ exists: boolean }>>(`SELECT to_regclass('public."ClipCreator"') IS NOT NULL AS "exists"`);
+  if (!exists) for (const statement of migrationStatements(sql)) await db.$executeRawUnsafe(statement);
+  const [{ tracked }] = await db.$queryRawUnsafe<Array<{ tracked: boolean }>>(`SELECT to_regclass('public."_prisma_migrations"') IS NOT NULL AS "tracked"`);
+  if (tracked) {
+    await db.$executeRawUnsafe(
+      `INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count)
+       SELECT gen_random_uuid()::text, $1::varchar, now(), $2::varchar, NULL, NULL, now(), 1
+       WHERE NOT EXISTS (SELECT 1 FROM "_prisma_migrations" WHERE migration_name = $2::varchar)`,
+      checksum,
+      CLIP_CREATORS_MIGRATION,
+    );
+  }
+  return !exists;
+}
+
+let creatorsReady: Promise<unknown> | null = null;
+
+/** Make sure the ClipCreator table and the ClipJob creator columns exist. */
+export function ensureCreatorSchema(): Promise<unknown> {
+  creatorsReady ??= ensureClipSchema()
+    .then(async () => {
+      const { CLIP_CREATORS_SQL, CLIP_CREATORS_CHECKSUM } = await import("./clipCreatorsSql");
+      return applyClipCreatorsMigration(CLIP_CREATORS_SQL, CLIP_CREATORS_CHECKSUM);
+    })
+    .catch((error) => {
+      creatorsReady = null;
+      throw error;
+    });
+  return creatorsReady;
+}
