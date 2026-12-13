@@ -9,7 +9,7 @@ const guarded = (path: string) => new RegExp(`^${config.matcher[0]}$`).test(path
 
 describe("proxy matcher", () => {
   it("lets every bearer-secret worker endpoint past the login guard", () => {
-    for (const path of ["/api/render/webhook", "/api/autopilot/tick", "/api/wan2gp/claim", "/api/pinterest/claim", "/api/flow/claim", "/api/flow/complete"]) {
+    for (const path of ["/api/render/webhook", "/api/clips/webhook", "/api/autopilot/tick", "/api/wan2gp/claim", "/api/pinterest/claim", "/api/flow/claim", "/api/flow/complete"]) {
       expect(guarded(path), path).toBe(false);
     }
   });
