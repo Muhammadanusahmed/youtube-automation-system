@@ -149,7 +149,8 @@ export async function learnFromPerformance(
   options: { client?: GeminiClient } = {},
 ): Promise<string | null> {
   const videos = await prisma.videoProject.findMany({
-    where: { channelId: channel.id, status: ProjectStatus.PUBLISHED, viewCount: { not: null } },
+    // Videos YouTube kept private never had a chance at views: they'd teach the wrong lessons.
+    where: { channelId: channel.id, status: ProjectStatus.PUBLISHED, viewCount: { not: null }, youtubeLocked: false },
     orderBy: { publishedAt: "desc" },
     take: 60,
     select: { title: true, topic: true, format: true, publishedAt: true, viewCount: true, likeCount: true, commentCount: true },

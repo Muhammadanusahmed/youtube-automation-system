@@ -3,6 +3,7 @@ import { ensureCreatorSchema } from "@/lib/ensureSchema";
 import { errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { createClipJob, renderClipJob, updateMoments } from "./clipJobs";
+import { channelInsights, clipsForCreator } from "./insights";
 import { listChannelUploads, type ResearchVideo } from "./videoResearch";
 
 /**
@@ -87,7 +88,9 @@ export async function autoClipStep(now: Date = new Date()): Promise<AutoClipResu
       { autoCreated: true },
     );
     const moments = job.moments as Array<{ id: string; start: number; end: number; title: string; score: number }>;
-    const keep = new Set(pickMoments(moments));
+    // Creators whose clips beat the channel's typical clip get an extra clip; weak ones get fewer.
+    const { bySource } = await channelInsights(channelId, now).catch(() => ({ bySource: [] }));
+    const keep = new Set(pickMoments(moments, clipsForCreator(bySource, creator.name, CLIPS_PER_VIDEO)));
     if (keep.size === 0) {
       await prisma.clipJob.update({ where: { id: job.id }, data: { status: ClipJobStatus.DONE, lastError: "No moment scored high enough to post." } });
       return { action: "skipped", message: `${who}: "${source.title}" had no moment strong enough to post.`, channelId };

@@ -200,7 +200,7 @@ export async function runMastermind(channel: Channel, now: Date = new Date(), cl
   const ninetyDaysAgo = new Date(now.getTime() - 90 * 86_400_000);
   const [published, upcoming, uploads90d] = await Promise.all([
     prisma.videoProject.findMany({
-      where: { channelId: channel.id, status: ProjectStatus.PUBLISHED, publishedAt: { gte: ninetyDaysAgo } },
+      where: { channelId: channel.id, status: ProjectStatus.PUBLISHED, youtubeLocked: false, publishedAt: { gte: ninetyDaysAgo } },
       select: { title: true, topic: true, format: true, publishedAt: true, viewCount: true, likeCount: true, commentCount: true, youtubeVideoId: true },
     }),
     prisma.videoProject.findMany({
