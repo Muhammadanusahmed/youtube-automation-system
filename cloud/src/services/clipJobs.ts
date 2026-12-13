@@ -17,6 +17,7 @@ import {
 } from "./clipContract";
 import { creditFor, requireClipPermission } from "./clipCreators";
 import { findMoments } from "./clipFinder";
+import { firstFreeSlot } from "./schedule";
 import { dispatchRepositoryEvent } from "./renderDispatcher";
 import { getResearchVideo } from "./videoResearch";
 
@@ -126,6 +127,12 @@ export async function deleteClipJob(jobId: string) {
 
 // ── Worker webhook ─────────────────────────────────────────────
 
+/** The channel's first posting slot that no video holds yet, or null without a schedule. */
+async function nextFreeSlot(channel: { id: string; name: string; postingCron: string | null; postingTimezone: string; isActive: boolean }, now = new Date()) {
+  const taken = await prisma.videoProject.findMany({ where: { channelId: channel.id, scheduledFor: { gte: now } }, select: { scheduledFor: true } });
+  return firstFreeSlot(channel, taken.map((t) => t.scheduledFor!), now);
+}
+
 const clipPath = (jobId: string, momentId: string) => `clips/${jobId}/${momentId}.mp4`;
 
 async function setMoment(jobId: string, momentId: string, patch: Partial<Moment>) {
@@ -172,6 +179,8 @@ export async function handleClipEvent(event: ClipEvent): Promise<ClipEventRespon
       if (moment.status === "done" && moment.projectId) return { ok: true }; // duplicate report
       const publicUrl = publicObjectUrl(clipPath(event.jobId, event.momentId));
       const channel = await prisma.channel.findUniqueOrThrow({ where: { id: job.channelId } });
+      // Daily auto-clips queue into the channel's posting schedule; hand-made clips post when published.
+      const slot = job.autoCreated ? await nextFreeSlot(channel) : null;
       const source = `https://youtu.be/${job.videoId}?t=${Math.floor(moment.start)}`;
       // A rendered project per clip, so the studio's normal publish flow (and autopilot) applies.
       const project = await prisma.videoProject.create({
@@ -187,6 +196,7 @@ export async function handleClipEvent(event: ClipEvent): Promise<ClipEventRespon
           renderedVideoUrl: publicUrl,
           renderRunId: event.runId,
           renderFinishedAt: new Date(),
+          scheduledFor: slot,
         },
       });
       await setMoment(event.jobId, event.momentId, { status: "done", videoUrl: publicUrl, projectId: project.id, error: null });

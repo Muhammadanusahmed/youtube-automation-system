@@ -13,6 +13,7 @@ import { pollMuapiClips } from "./muapi";
 import { runOfficer } from "./officer";
 import { rescheduleOverdue } from "./overdue";
 import { autoTrashStale } from "./stuck";
+import { autoClipStep } from "./clipAutopilot";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
 import { proposeTopic } from "./topicPlanner";
@@ -53,7 +54,7 @@ export const PLANNING_PAUSE_MS = 12 * 60 * 60 * 1000;
 const EVENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const VERIFY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type TickAction = "repaired" | "mastermind" | "packaged" | "reviewed" | "analyzed" | "published" | "dispatched" | "filled" | "scripted" | "verified" | "planned" | "waiting" | "error" | "idle";
+export type TickAction = "clipped" | "repaired" | "mastermind" | "packaged" | "reviewed" | "analyzed" | "published" | "dispatched" | "filled" | "scripted" | "verified" | "planned" | "waiting" | "error" | "idle";
 
 export interface TickResult {
   action: TickAction;
@@ -597,6 +598,13 @@ async function tick(now: Date): Promise<TickResult> {
       await log("error", "error", message, ids);
       return { action: "error", message, more: true, swept, ...ids };
     }
+  }
+
+  // Daily clips from approved creators: one creator per step, each at most once a day.
+  const clip = await autoClipStep(now).catch((error) => ({ action: "error" as const, message: `Auto-clip failed: ${errorMessage(error)}`, channelId: undefined }));
+  if (clip) {
+    await log(clip.action === "error" ? "error" : "info", clip.action === "error" ? "error" : "clipped", clip.message, clip.channelId ? { channelId: clip.channelId } : {});
+    return { action: clip.action === "error" ? "error" : "clipped", message: clip.message, more: true, swept, ...(clip.channelId ? { channelId: clip.channelId } : {}) };
   }
 
   const paused = await pausedChannels(channels, now);

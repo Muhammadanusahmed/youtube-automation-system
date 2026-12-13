@@ -92,3 +92,13 @@ it("clip-done credits an approved creator in the description", async () => {
   expect(description).toContain("From the full video: https://youtu.be/dQw4w9WgXcQ?t=10");
   expect(description).toContain("Credit: GTA Guy (https://www.youtube.com/@gtaguy). Clipped with the creator's permission.");
 });
+
+it("clip-done puts a daily auto-clip into the channel's next free slot", async () => {
+  row.autoCreated = true;
+  db.channel.findUniqueOrThrow.mockResolvedValue({ id: "ch1", name: "Main", defaultPrivacy: "PUBLIC", postingCron: "0 17 * * *", postingTimezone: "UTC", isActive: true });
+  (db.videoProject as unknown as { findMany: ReturnType<typeof vi.fn> }).findMany = vi.fn(async () => []);
+  await handleClipEvent({ event: "clip-done", ...ids, momentId: "a", bytes: 123 });
+  const data = db.videoProject.create.mock.calls[0][0].data as { scheduledFor: Date | null };
+  expect(data.scheduledFor).toBeInstanceOf(Date);
+  expect(data.scheduledFor!.getUTCHours()).toBe(17);
+});
