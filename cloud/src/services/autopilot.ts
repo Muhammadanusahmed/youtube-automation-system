@@ -12,6 +12,7 @@ import { findChannelForMastermind, runMastermind } from "./mastermind";
 import { pollMuapiClips } from "./muapi";
 import { runOfficer } from "./officer";
 import { rescheduleOverdue } from "./overdue";
+import { autoTrashStale } from "./stuck";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
 import { proposeTopic } from "./topicPlanner";
@@ -359,6 +360,8 @@ async function tick(now: Date): Promise<TickResult> {
   const swept = await sweepStaleRenders(now);
   // Before publishing or planning, so a missed video takes the next slot instead of a new one.
   await rescheduleOverdue(now, MAX_AUTOPILOT_FAILURES);
+  // Videos that kept failing for days hold no finished work: clear them so fresh ones take their slots.
+  await autoTrashStale(now).catch((error) => console.error("Auto-trash failed", error));
   // The mastermind's officer revives or replaces anything that stopped, before any work is picked.
   try {
     const officer = await runOfficer(MAX_AUTOPILOT_FAILURES, now);

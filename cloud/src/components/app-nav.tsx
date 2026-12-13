@@ -12,6 +12,7 @@ const LINKS = [
   { href: "/growth-lab", label: "Growth Lab", match: (p: string) => p.startsWith("/growth-lab") },
   { href: "/research", label: "Research", match: (p: string) => p.startsWith("/research") },
   { href: "/clips", label: "Clips", match: (p: string) => p.startsWith("/clips") },
+  { href: "/stuck", label: "Stuck", match: (p: string) => p.startsWith("/stuck") },
 ];
 
 export function AppNav() {
