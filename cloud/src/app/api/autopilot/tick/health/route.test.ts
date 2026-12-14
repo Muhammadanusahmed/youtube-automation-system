@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const health = vi.hoisted(() => ({ runHealthCheck: vi.fn() }));
 vi.mock("@/services/healthAlerts", () => health);
+vi.mock("@/services/campaignScout", () => ({ runCampaignScout: vi.fn(async () => null) }));
 
 import { GET } from "./route";
 
@@ -24,7 +25,7 @@ describe("GET /api/autopilot/tick/health", () => {
   it("runs a forced check and reports what was emailed", async () => {
     health.runHealthCheck.mockResolvedValue({ problems: [{ key: "stuck" }, { key: "locked-private" }], emailed: [{ key: "stuck" }] });
     const res = await call(`Bearer ${SECRET}`);
-    expect(await res.json()).toEqual({ problems: ["stuck", "locked-private"], emailed: ["stuck"], emailError: null });
+    expect(await res.json()).toEqual({ problems: ["stuck", "locked-private"], emailed: ["stuck"], emailError: null, scout: null });
     expect(health.runHealthCheck).toHaveBeenCalledWith(expect.any(Date), { force: true });
   });
 });

@@ -15,6 +15,7 @@ import { rescheduleOverdue } from "./overdue";
 import { autoTrashStale } from "./stuck";
 import { recordAutopilotHeartbeat, runHealthCheck } from "./healthAlerts";
 import { autoClipStep } from "./clipAutopilot";
+import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
 import { proposeTopic } from "./topicPlanner";
@@ -351,6 +352,8 @@ export async function autopilotTick(now: Date = new Date()): Promise<TickResult>
   // Proof of life for the health check, and an hourly check that emails new problems. Never blocks a step.
   await recordAutopilotHeartbeat(now).catch((error) => console.error("Heartbeat failed", error));
   await runHealthCheck(now).catch((error) => console.error("Health check failed", error));
+  // Once a day: new gaming campaigns on Content Rewards, emailed to the operator.
+  await runCampaignScout(now).catch((error) => console.error("Campaign scout failed", error));
   const result = await tick(now);
   // Idle runs report the Flow queue, so a stuck clip and its reason show in the run's log.
   if (result.action === "idle") {
@@ -392,6 +395,7 @@ async function tick(now: Date): Promise<TickResult> {
       const { youtubeVideoId, locked } = await publishRenderedProject(toPublish.id, now);
       const message = `${name} published to YouTube (https://youtu.be/${youtubeVideoId})${locked ? ", but YouTube kept it private" : ""}.`;
       await log(locked ? "error" : "info", "published", message, ids);
+      if (!locked) await remindCampaignSubmit(toPublish.id, youtubeVideoId).catch((error) => console.error("Campaign reminder failed", error));
       return { action: "published", message, more: true, swept, ...ids };
     } catch (error) {
       const message = `${name} could not be published: ${errorMessage(error)}`;
