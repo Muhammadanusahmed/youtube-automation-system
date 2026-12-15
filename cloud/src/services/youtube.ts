@@ -1,3 +1,4 @@
+import { footageCredits } from "./footageContract";
 import { SCENE_TAIL_SECONDS } from "../../remotion/timeline";
 import type { Channel, Scene, VideoProject } from "@/generated/prisma/client";
 import { ProjectStatus, type PrivacyStatus } from "@/generated/prisma/enums";
@@ -120,12 +121,15 @@ type ProjectForMetadata = Pick<
 /** Snippet + status for videos.insert, following YouTube's field limits. */
 export function buildYouTubeMetadata(
   project: ProjectForMetadata,
-  scenes: Pick<Scene, "sceneIndex" | "durationSeconds">[],
+  scenes: (Pick<Scene, "sceneIndex" | "durationSeconds"> & Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipPrompt" | "videoClipUrl">>)[],
   channel: Pick<Channel, "language">,
   now: Date = new Date(),
 ): YouTubeVideoMetadata {
   const title = (project.title?.trim() || project.topic).replace(/[<>]/g, "").slice(0, 100);
   let description = (project.description ?? "").replace(/[<>]/g, "").trim();
+  // Real footage from other creators is credited, as their permission or CC BY license requires.
+  const credits = footageCredits(scenes).filter((line) => !description.includes(line));
+  if (credits.length) description = `${description}\n\n${credits.join("\n")}`.trim();
 
   if (project.format === "LONG_FORM") {
     const script = ScriptSchema.safeParse(project.script);

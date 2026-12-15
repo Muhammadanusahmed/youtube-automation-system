@@ -1,0 +1,72 @@
+name: Footage video
+
+# Real footage for scenes: cuts the sections the footage planner chose (permitted creators'
+# uploads or Creative Commons videos) and uploads them as the scenes' clips. Started by the app
+# (repository_dispatch from cloud/src/services/footage.ts) or by hand from the Actions tab.
+# GitHub only runs repository_dispatch workflows that exist on the default branch.
+#
+# Repository secrets (the same ones the clip workflow uses):
+#   APP_URL, RENDER_WEBHOOK_SECRET, and optionally YOUTUBE_COOKIES for YouTube's bot check.
+
+on:
+  repository_dispatch:
+    types: [footage-video]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One worker at a time; it claims every waiting scene in turn.
+concurrency:
+  group: footage
+  cancel-in-progress: false
+
+jobs:
+  footage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        working-directory: cloud
+    env:
+      APP_URL: ${{ secrets.APP_URL }}
+      RENDER_WEBHOOK_SECRET: ${{ secrets.RENDER_WEBHOOK_SECRET }}
+    steps:
+      - name: Check secrets
+        working-directory: .
+        run: |
+          if [[ -z "$APP_URL" || -z "$RENDER_WEBHOOK_SECRET" ]]; then
+            echo "::error::Add the APP_URL and RENDER_WEBHOOK_SECRET repository secrets"; exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+
+      - name: Install FFmpeg and yt-dlp
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --quiet --upgrade --break-system-packages yt-dlp
+          yt-dlp --version
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Write YouTube cookies
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+        run: |
+          if [[ -n "$YOUTUBE_COOKIES" ]]; then
+            printf '%s\n' "$YOUTUBE_COOKIES" > "$RUNNER_TEMP/cookies.txt"
+            echo "YOUTUBE_COOKIES_FILE=$RUNNER_TEMP/cookies.txt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cut and upload footage
+        run: npm run footage:worker

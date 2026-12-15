@@ -53,6 +53,8 @@ export interface ResearchVideo {
   comments: number | null;
   tags: string[];
   description: string;
+  /** "creativeCommon" (CC BY: anyone may reuse with credit) or "youtube" (standard license). */
+  license?: string | null;
 }
 
 export interface ResearchPlaylist {
@@ -95,6 +97,7 @@ interface ApiVideo {
   snippet?: { title?: string; channelTitle?: string; channelId?: string; publishedAt?: string; description?: string; tags?: string[]; thumbnails?: Record<string, { url?: string }> };
   contentDetails?: { duration?: string };
   statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+  status?: { license?: string };
 }
 
 const num = (v: string | undefined) => (v == null ? null : Number(v));
@@ -114,6 +117,7 @@ function toResearchVideo(v: ApiVideo): ResearchVideo {
     comments: num(v.statistics?.commentCount),
     tags: v.snippet?.tags ?? [],
     description: v.snippet?.description ?? "",
+    license: v.status?.license ?? null,
   };
 }
 
@@ -122,7 +126,7 @@ async function fetchVideos(ids: string[], token: string): Promise<ResearchVideo[
   for (let i = 0; i < ids.length; i += 50) {
     const page = await ytGet<{ items?: ApiVideo[] }>(
       "videos",
-      { part: "snippet,contentDetails,statistics", id: ids.slice(i, i + 50).join(","), maxResults: "50" },
+      { part: "snippet,contentDetails,statistics,status", id: ids.slice(i, i + 50).join(","), maxResults: "50" },
       token,
     );
     out.push(...(page.items ?? []).map(toResearchVideo));
@@ -199,6 +203,35 @@ export async function listChannelUploads(channelId: string, limit = 15): Promise
   const ids = (page.items ?? []).map((i) => i.contentDetails?.videoId).filter((id): id is string => Boolean(id));
   const videos = ids.length ? await fetchVideos(ids, token) : [];
   return videos.sort((a, b) => Date.parse(b.publishedAt ?? "0") - Date.parse(a.publishedAt ?? "0"));
+}
+
+export const CREATIVE_COMMONS = "creativeCommon";
+
+/**
+ * Videos on a topic that their uploaders licensed Creative Commons Attribution (CC BY): reuse is
+ * allowed with credit. Most relevant first, each license re-checked on the video itself
+ * (search 100 quota units + 1 for details).
+ */
+export async function searchCreativeCommons(query: string, options: { publishedAfter?: Date; limit?: number } = {}): Promise<ResearchVideo[]> {
+  const token = await researchToken();
+  const page = await ytGet<{ items?: Array<{ id?: { videoId?: string } }> }>(
+    "search",
+    {
+      part: "id",
+      type: "video",
+      q: query.slice(0, 200),
+      videoLicense: CREATIVE_COMMONS,
+      relevanceLanguage: "en",
+      safeSearch: "moderate",
+      ...(options.publishedAfter ? { publishedAfter: options.publishedAfter.toISOString() } : {}),
+      maxResults: String(Math.min(50, options.limit ?? 15)),
+    },
+    token,
+  );
+  const ids = (page.items ?? []).map((i) => i.id?.videoId).filter((id): id is string => Boolean(id));
+  const videos = ids.length ? await fetchVideos(ids, token) : [];
+  const order = new Map(ids.map((id, i) => [id, i]));
+  return videos.filter((v) => v.license === CREATIVE_COMMONS).sort((a, b) => order.get(a.id)! - order.get(b.id)!);
 }
 
 /** Playlist details and up to `limit` of its videos (1 quota unit per 50 videos). */

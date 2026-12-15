@@ -18,7 +18,8 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:studio": "prisma studio",
-    "clip:worker": "tsx scripts/clip-worker.ts"
+    "clip:worker": "tsx scripts/clip-worker.ts",
+    "footage:worker": "tsx scripts/footage-worker.ts"
   },
   "dependencies": {
     "@fontsource/montserrat": "^5.3.0",

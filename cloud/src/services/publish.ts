@@ -38,7 +38,7 @@ async function downloadRendered(url: string): Promise<Uint8Array> {
 export async function publishRenderedProject(projectId: string, now: Date = new Date()): Promise<{ youtubeVideoId: string; locked: boolean }> {
   const project = await prisma.videoProject.findUnique({
     where: { id: projectId },
-    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, locked: true } } },
+    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, aiClipPrompt: true, locked: true } } },
   });
   if (!project) throw new PipelineError("NOT_FOUND", `Project ${projectId} not found.`);
   if (project.youtubeVideoId) throw new PipelineError("CONFLICT", "This video is already on YouTube.");

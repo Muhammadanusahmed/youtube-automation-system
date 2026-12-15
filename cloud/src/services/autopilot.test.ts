@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(() => ({
   channel: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
   videoProject: { findMany: vi.fn(), updateMany: vi.fn(), update: vi.fn(), create: vi.fn() },
-  autopilotEvent: { create: vi.fn(), deleteMany: vi.fn() },
-  scene: { update: vi.fn(), findMany: vi.fn(async () => []), findUnique: vi.fn(async () => ({ sceneIndex: 1, visualPrompt: "a lion", narrationText: "roar", project: { channel: { mascotName: null, mascotLook: null } } })) },
+  autopilotEvent: { create: vi.fn(), deleteMany: vi.fn(), count: vi.fn(async () => 0) },
+  scene: { update: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn(async () => []), findUnique: vi.fn(async () => ({ sceneIndex: 1, visualPrompt: "a lion", narrationText: "roar", project: { channel: { mascotName: null, mascotLook: null } } })) },
 }));
 const pipeline = vi.hoisted(() => ({ dispatchCloudRender: vi.fn(), fillSceneAssets: vi.fn(), generateProjectScript: vi.fn() }));
 const planner = vi.hoisted(() => ({ proposeTopic: vi.fn() }));
@@ -32,6 +32,8 @@ const wan2gp = vi.hoisted(() => ({ queueSceneClip: vi.fn() }));
 vi.mock("./wan2gp", () => wan2gp);
 vi.mock("./flowWorker", () => flowWorker);
 vi.mock("./flowPlan", async (importActual) => ({ ...(await importActual<typeof import("./flowPlan")>()), ...flowPlan }));
+const footage = vi.hoisted(() => ({ footageEnabled: vi.fn(() => false), planFootage: vi.fn(), nudgeFootageWorker: vi.fn(async () => false) }));
+vi.mock("./footage", async (importActual) => ({ ...(await importActual<typeof import("./footage")>()), ...footage }));
 vi.mock("./mastermind", () => ({ findChannelForMastermind: vi.fn(async () => null), runMastermind: vi.fn() }));
 
 import { MAX_AUTOPILOT_FAILURES, PINTEREST_WAIT_MS, PROVIDER_RETRY_MS, autopilotTick, createVideoNow, createVideosAhead } from "./autopilot";
@@ -100,6 +102,8 @@ beforeEach(() => {
   flowWorker.flowWorkerStatus.mockReset().mockResolvedValue({ ready: false });
   flowWorker.dropQueuedFlowClips.mockReset().mockResolvedValue(0);
   flowPlan.planFlowHook.mockReset();
+  footage.footageEnabled.mockReset().mockReturnValue(false);
+  footage.planFootage.mockReset();
 });
 
 describe("auto-publish catch-up", () => {
@@ -164,8 +168,29 @@ describe("autopilotTick", () => {
     projectsQuery({ work: [project({ scenes })] });
     pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 2, skipped: null, generated: ["visual"], errors: [] });
     const result = await autopilotTick(NOW);
-    expect(pipeline.fillSceneAssets).toHaveBeenCalledWith("s2", { visualSource: "PEXELS" });
+    expect(pipeline.fillSceneAssets).toHaveBeenCalledWith("s2", { visualSource: "PEXELS", videoOnly: true });
     expect(result).toMatchObject({ action: "filled", more: true });
+  });
+
+  it("looks for real footage before filling any scene, when footage is on", async () => {
+    footage.footageEnabled.mockReturnValue(true);
+    projectsQuery({ work: [project({ scenes: [{ ...ready(0), imageUrl: null }, { ...ready(1), imageUrl: null }] })] });
+    footage.planFootage.mockResolvedValue({ sources: 1, matched: 2, scenes: 2, note: "2 of 2 scenes get real footage from 1 video" });
+    const result = await autopilotTick(NOW);
+    expect(footage.planFootage).toHaveBeenCalledWith("p1", NOW);
+    expect(pipeline.fillSceneAssets).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ action: "planned", more: true });
+  });
+
+  it("fills scenes the footage planner already went through, skipping footage still on its way", async () => {
+    footage.footageEnabled.mockReturnValue(true);
+    const queued = { ...ready(0), imageUrl: null, aiClipEngine: "FOOTAGE", aiClipStatus: "QUEUED", aiClipUpdatedAt: new Date() };
+    const none = { ...ready(1), imageUrl: null, aiClipEngine: "FOOTAGE", aiClipStatus: "FAILED", aiClipUpdatedAt: NOW };
+    projectsQuery({ work: [project({ scenes: [queued, none] })] });
+    pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 1, skipped: null, generated: ["visual"], errors: [] });
+    await autopilotTick(NOW);
+    expect(footage.planFootage).not.toHaveBeenCalled();
+    expect(pipeline.fillSceneAssets).toHaveBeenCalledWith("s1", { visualSource: "PEXELS", videoOnly: true });
   });
 
   it("holds a render while a recent Pinterest search is pending, then renders anyway", async () => {
@@ -186,7 +211,7 @@ describe("autopilotTick", () => {
     projectsQuery({ work: [project({ scenes: [waiting, { ...ready(1), imageUrl: null }] })] });
     pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 1, skipped: null, generated: ["visual"], errors: [] });
     await autopilotTick(NOW);
-    expect(pipeline.fillSceneAssets).toHaveBeenCalledWith("s1", { visualSource: "PEXELS" });
+    expect(pipeline.fillSceneAssets).toHaveBeenCalledWith("s1", { visualSource: "PEXELS", videoOnly: true });
   });
 
   it("counts failures and parks the project as FAILED on the last attempt", async () => {
@@ -217,6 +242,47 @@ describe("autopilotTick", () => {
     projectsQuery({ work: [project({ scenes: [{ ...ready(0), imageUrl: null }], autopilotRetryAt: new Date(NOW.getTime() + 60_000) })] });
     await autopilotTick(NOW);
     expect(pipeline.fillSceneAssets).not.toHaveBeenCalled();
+  });
+
+  it("moves the slot to a new topic when a scene has no real video, instead of using a picture", async () => {
+    projectsQuery({ work: [project({ title: "GTA 6 hidden island", scenes: [{ ...ready(0), imageUrl: null }] })], recent: [] });
+    pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 0, generated: ["audio"], errors: ["Visual: No video clip found"], noVideo: true });
+    planner.proposeTopic.mockResolvedValue({ topic: "GTA 6 police chases", model: "m" });
+    db.autopilotEvent.count.mockResolvedValue(1);
+    const result = await autopilotTick(NOW);
+    expect(result).toMatchObject({ action: "replanned", projectId: "p1" });
+    expect(result.message).toContain("switch 2 of 3");
+    expect(planner.proposeTopic.mock.calls[0][0].recentTopics.slice(0, 2)).toEqual(["Salary day habits", "GTA 6 hidden island"]);
+    expect(db.scene.deleteMany).toHaveBeenCalledWith({ where: { projectId: "p1" } });
+    expect(db.videoProject.update.mock.calls[0][0]).toMatchObject({ where: { id: "p1" }, data: { topic: "GTA 6 police chases", title: null, status: "DRAFT" } });
+  });
+
+  it("gives up on the slot after three topic switches", async () => {
+    projectsQuery({ work: [project({ scenes: [{ ...ready(0), imageUrl: null }] })] });
+    pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 0, generated: [], errors: ["Visual: No video clip found"], noVideo: true });
+    db.autopilotEvent.count.mockResolvedValue(3);
+    const result = await autopilotTick(NOW);
+    expect(result.action).toBe("error");
+    expect(planner.proposeTopic).not.toHaveBeenCalled();
+    expect(db.scene.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("still makes AI images when VIDEO_ONLY is off", async () => {
+    vi.stubEnv("VIDEO_ONLY", "off");
+    db.channel.findMany.mockResolvedValue([{ ...CHANNEL, autopilotVisualSource: "POLLINATIONS" }]);
+    projectsQuery({ work: [project({ scenes: [{ ...ready(0), imageUrl: null }] })] });
+    pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 0, generated: ["visual"], errors: [] });
+    await autopilotTick(NOW);
+    expect(pipeline.fillSceneAssets.mock.calls[0][1]).toEqual({ visualSource: "POLLINATIONS", voiceOnly: undefined });
+    vi.unstubAllEnvs();
+  });
+
+  it("turns an AI-image channel into stock video when video only is on", async () => {
+    db.channel.findMany.mockResolvedValue([{ ...CHANNEL, autopilotVisualSource: "POLLINATIONS" }]);
+    projectsQuery({ work: [project({ scenes: [{ ...ready(0), imageUrl: null }] })] });
+    pipeline.fillSceneAssets.mockResolvedValue({ sceneIndex: 0, generated: ["visual"], errors: [] });
+    await autopilotTick(NOW);
+    expect(pipeline.fillSceneAssets.mock.calls[0][1]).toMatchObject({ visualSource: "PEXELS", videoOnly: true });
   });
 
   it("writes the script for a planned video", async () => {

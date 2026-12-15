@@ -146,6 +146,8 @@ export interface StockSearchOptions {
   minDurationSeconds?: number;
   /** Skip these asset URLs (e.g. the scene's current clip) so "regenerate" yields something new. */
   excludeUrls?: string[];
+  /** Videos only: never fall back to a stock photo. */
+  videoOnly?: boolean;
 }
 
 async function pexelsGet<T>(path: string, params: Record<string, string>): Promise<T> {
@@ -242,7 +244,133 @@ export async function searchPexelsPhoto(query: string, options: StockSearchOptio
   return null;
 }
 
-/** B-roll first; fall back to a stock photo when no clip matches. */
+// ─────────────────────────────────────────────────────────────
+// Pixabay (free stock library; used when Pexels has no key, refuses, or has nothing)
+// ─────────────────────────────────────────────────────────────
+
+interface PixabayRendition {
+  url: string;
+  width: number;
+  height: number;
+  thumbnail?: string;
+}
+
+interface PixabayVideo {
+  id: number;
+  pageURL: string;
+  duration: number;
+  user?: string;
+  videos: Partial<Record<"large" | "medium" | "small" | "tiny", PixabayRendition>>;
+}
+
+interface PixabayImage {
+  id: number;
+  pageURL: string;
+  user?: string;
+  largeImageURL: string;
+  webformatURL: string;
+  imageWidth: number;
+  imageHeight: number;
+}
+
+async function pixabayGet<T>(path: string, params: Record<string, string>): Promise<T> {
+  const key = requireEnv("PIXABAY_API_KEY");
+  const url = `https://pixabay.com${path}?${new URLSearchParams({ key, safesearch: "true", per_page: "30", ...params })}`;
+  let res: Response;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+  } catch (error) {
+    throw new PipelineError("PROVIDER", `Pixabay request failed: ${errorMessage(error)}`, { cause: error });
+  }
+  if (!res.ok) {
+    const hint = res.status === 429 ? " (rate limit reached)" : res.status === 400 ? " (check PIXABAY_API_KEY)" : "";
+    throw new PipelineError("PROVIDER", `Pixabay returned ${res.status}${hint}`);
+  }
+  return (await res.json()) as T;
+}
+
+const pixabayQuery = (query: string) => query.replace(/\s+/g, " ").trim().slice(0, 100);
+
+/** The rendition closest to 1080p on its short side. */
+function pickPixabayRendition(video: PixabayVideo): PixabayRendition | null {
+  const all = Object.values(video.videos).filter((r): r is PixabayRendition => Boolean(r?.url && r.width && r.height));
+  const score = (r: PixabayRendition) => {
+    const short = Math.min(r.width, r.height);
+    return short >= 1080 ? short - 1080 : (1080 - short) * 4;
+  };
+  return all.sort((a, b) => score(a) - score(b))[0] ?? null;
+}
+
+export async function searchPixabayVideo(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
+  const data = await pixabayGet<{ hits?: PixabayVideo[] }>("/api/videos/", { q: pixabayQuery(query) });
+  const exclude = new Set(options.excludeUrls ?? []);
+  const minDuration = options.minDurationSeconds ?? 0;
+  const eligible = (data.hits ?? [])
+    .map((video) => ({ video, file: pickPixabayRendition(video) }))
+    .filter((x): x is { video: PixabayVideo; file: PixabayRendition } => Boolean(x.file) && !exclude.has(x.file!.url));
+  const fits = (f: PixabayRendition) => (options.orientation === "portrait" ? f.height >= f.width : f.width >= f.height);
+  // Pixabay has few vertical clips: prefer one that fits the frame and the narration, else crop a wide one.
+  const choice =
+    eligible.find(({ video, file }) => fits(file) && video.duration >= minDuration) ??
+    eligible.find(({ file }) => fits(file)) ??
+    eligible.find(({ video }) => video.duration >= minDuration) ??
+    eligible[0];
+  if (!choice) return null;
+  return {
+    kind: "video",
+    url: choice.file.url,
+    previewUrl: choice.file.thumbnail ?? choice.video.videos.medium?.thumbnail ?? choice.file.url,
+    width: choice.file.width,
+    height: choice.file.height,
+    durationSeconds: choice.video.duration,
+    pexelsId: choice.video.id,
+    pageUrl: choice.video.pageURL,
+    credit: choice.video.user ?? null,
+  };
+}
+
+export async function searchPixabayPhoto(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
+  const data = await pixabayGet<{ hits?: PixabayImage[] }>("/api/", {
+    q: pixabayQuery(query),
+    image_type: "photo",
+    orientation: options.orientation === "portrait" ? "vertical" : "horizontal",
+  });
+  const exclude = new Set(options.excludeUrls ?? []);
+  const photo = (data.hits ?? []).find((p) => !exclude.has(p.largeImageURL));
+  if (!photo) return null;
+  return {
+    kind: "photo",
+    url: photo.largeImageURL,
+    previewUrl: photo.webformatURL,
+    width: photo.imageWidth,
+    height: photo.imageHeight,
+    durationSeconds: null,
+    pexelsId: photo.id,
+    pageUrl: photo.pageURL,
+    credit: photo.user ?? null,
+  };
+}
+
+/** A stock library is set up: Pexels or Pixabay. */
+export function stockConfigured(): boolean {
+  return Boolean(optionalEnv("PEXELS_API_KEY") || optionalEnv("PIXABAY_API_KEY"));
+}
+
+/**
+ * B-roll first, then a stock photo: from Pexels when it has a key, else (or when Pexels refuses or
+ * finds nothing) from Pixabay.
+ */
 export async function findStockVisual(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
-  return (await searchPexelsVideo(query, options)) ?? (await searchPexelsPhoto(query, options));
+  const pexels = Boolean(optionalEnv("PEXELS_API_KEY"));
+  const pixabay = Boolean(optionalEnv("PIXABAY_API_KEY"));
+  if (!pexels && !pixabay) throw new PipelineError("CONFIG", "PEXELS_API_KEY or PIXABAY_API_KEY is not set. Add a free key to Vercel for stock videos.");
+  if (pexels) {
+    try {
+      const found = (await searchPexelsVideo(query, options)) ?? (options.videoOnly ? null : await searchPexelsPhoto(query, options));
+      if (found || !pixabay) return found;
+    } catch (error) {
+      if (!pixabay || !(error instanceof PipelineError) || error.code !== "PROVIDER") throw error;
+    }
+  }
+  return (await searchPixabayVideo(query, options)) ?? (options.videoOnly ? null : await searchPixabayPhoto(query, options));
 }

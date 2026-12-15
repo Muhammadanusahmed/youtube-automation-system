@@ -1,5 +1,6 @@
-import type { Channel, Scene, VideoProject } from "@/generated/prisma/client";
+import { Prisma, type Channel, type Scene, type VideoProject } from "@/generated/prisma/client";
 import { ProjectStatus, VisualSource } from "@/generated/prisma/enums";
+import { optionalEnv } from "@/lib/env";
 import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { analyzeChannel, findChannelToAnalyze } from "./analytics";
@@ -16,6 +17,8 @@ import { autoTrashStale } from "./stuck";
 import { recordAutopilotHeartbeat, runHealthCheck } from "./healthAlerts";
 import { autoClipStep } from "./clipAutopilot";
 import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
+import { footageEnabled, needsFootagePlan, nudgeFootageWorker, planFootage } from "./footage";
+import { footagePending } from "./footageContract";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
 import { proposeTopic } from "./topicPlanner";
@@ -56,7 +59,7 @@ export const PLANNING_PAUSE_MS = 12 * 60 * 60 * 1000;
 const EVENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const VERIFY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type TickAction = "clipped" | "repaired" | "mastermind" | "packaged" | "reviewed" | "analyzed" | "published" | "dispatched" | "filled" | "scripted" | "verified" | "planned" | "waiting" | "error" | "idle";
+export type TickAction = "clipped" | "repaired" | "mastermind" | "packaged" | "reviewed" | "analyzed" | "published" | "dispatched" | "filled" | "scripted" | "verified" | "planned" | "replanned" | "waiting" | "error" | "idle";
 
 export interface TickResult {
   action: TickAction;
@@ -104,9 +107,18 @@ type WorkProject = Pick<VideoProject, "id" | "channelId" | "status" | "topic" | 
 /** How long a render waits for the Pinterest worker before going out with the placeholder image. */
 export const PINTEREST_WAIT_MS = 2 * 60 * 60 * 1000;
 
-function autopilotVisualSource(source: VisualSource): "POLLINATIONS" | "PEXELS" | "PINTEREST" {
-  return source === VisualSource.PEXELS || source === VisualSource.PINTEREST ? source : "POLLINATIONS";
+function autopilotVisualSource(source: VisualSource, videoOnly = false): "POLLINATIONS" | "PEXELS" | "PINTEREST" {
+  if (source === VisualSource.PEXELS || source === VisualSource.PINTEREST) return source;
+  return videoOnly ? "PEXELS" : "POLLINATIONS";
 }
+
+/** Autopilot videos use real video only (footage, stock clips, Pinterest), never pictures, unless VIDEO_ONLY=off. */
+export function videoOnlyEnabled(): boolean {
+  return optionalEnv("VIDEO_ONLY", "on") !== "off";
+}
+
+/** A video whose scenes can't all get a real clip is given a new topic, at most this many times. */
+export const MAX_TOPIC_SWITCHES = 3;
 
 /**
  * How long a render waits for the Google Flow worker (on the operator's computer, which may be
@@ -127,6 +139,7 @@ function awaitingPinterest(p: WorkProject, now: Date, flowReady: boolean, flowOn
     if (flowOnly && s.aiClipEngine === "FLOW") return s.aiClipStatus === "QUEUED" || s.aiClipStatus === "RUNNING";
     const since = now.getTime() - (s.aiClipUpdatedAt?.getTime() ?? 0);
     if (s.aiClipEngine === "PINTEREST") return (s.aiClipStatus === "QUEUED" || s.aiClipStatus === "RUNNING") && since < PINTEREST_WAIT_MS;
+    if (footagePending(s, now.getTime())) return true;
     if (s.aiClipEngine === "FLOW") {
       if (s.aiClipStatus === "RUNNING") return since < FLOW_RUNNING_WAIT_MS;
       if (s.aiClipStatus === "QUEUED") return flowReady && since < FLOW_WAIT_MS;
@@ -229,6 +242,13 @@ function findWork(projects: WorkProject[], channels: Map<string, AutopilotChanne
     // A failed render (not a failed script or asset step) is retried while attempts remain.
     if (p.status === ProjectStatus.FAILED && !channel.autopilotReview && complete(p)) return { kind: "dispatch" as const, project: p, channel };
   }
+  // Real footage first: before any image is made, look for footage we may use for the scenes.
+  if (footageEnabled()) {
+    for (const p of projects) {
+      const ch = channels.get(p.channelId)!;
+      if (p.status === ProjectStatus.SCRIPTED && !ch.flowOnly && needsFootagePlan(p.scenes)) return { kind: "footage" as const, project: p, channel: ch };
+    }
+  }
   for (const p of projects) {
     if (p.status !== ProjectStatus.SCRIPTED && p.status !== ProjectStatus.FAILED) continue;
     const ch = channels.get(p.channelId)!;
@@ -296,7 +316,7 @@ async function findSlotsToPlan(channels: AutopilotChannel[], now: Date) {
   return due.sort((a, b) => a.slot.getTime() - b.slot.getTime());
 }
 
-async function nextTopic(channel: AutopilotChannel): Promise<{ topic: string; source: string }> {
+async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promise<{ topic: string; source: string }> {
   const backlog = (channel.topicBacklog ?? "").split("\n").map((t) => t.trim());
   const index = backlog.findIndex(Boolean);
   if (index >= 0) {
@@ -319,9 +339,30 @@ async function nextTopic(channel: AutopilotChannel): Promise<{ topic: string; so
     channelPrompt: channel.defaultScriptPrompt,
     performanceNotes: channel.learnFromAnalytics ? channel.performanceNotes : null,
     growth: growthBrief("topic", channel.growthGoal, channel.mastermind ? channel.mastermindNotes : null),
-    recentTopics: recent.flatMap((p) => [p.title, p.topic].filter((t): t is string => Boolean(t))),
+    recentTopics: [...avoid, ...recent.flatMap((p) => [p.title, p.topic].filter((t): t is string => Boolean(t)))],
   });
   return { topic, source: "Gemini" };
+}
+
+/**
+ * No real video exists for one of the video's scenes: start the same slot over on a new topic
+ * (script, footage and clips again) instead of filling the gap with a picture.
+ */
+async function switchTopic(project: WorkProject, channel: AutopilotChannel): Promise<string> {
+  const switches = await prisma.autopilotEvent.count({ where: { projectId: project.id, action: "topicswitch" } });
+  if (switches >= MAX_TOPIC_SWITCHES) {
+    throw new Error(`No real video found for ${MAX_TOPIC_SWITCHES + 1} topics in a row; add allowed creators (Clips, Creators) or a stock video key, or pick a topic by hand.`);
+  }
+  const old = project.title ?? project.topic;
+  const { topic, source } = await nextTopic(channel, [project.topic, project.title].filter((t): t is string => Boolean(t)));
+  await prisma.scene.deleteMany({ where: { projectId: project.id } });
+  await prisma.videoProject.update({
+    where: { id: project.id },
+    data: { topic, title: null, description: null, tags: [], script: Prisma.DbNull, status: ProjectStatus.DRAFT, labsAppliedAt: null, lastError: null },
+  });
+  const message = `"${old}": no real video found for every scene, so the slot moves to a new topic from ${source}: "${topic}" (switch ${switches + 1} of ${MAX_TOPIC_SWITCHES}).`;
+  await log("info", "topicswitch", message, { projectId: project.id, channelId: channel.id });
+  return message;
 }
 
 let officerError: string | null = null;
@@ -354,6 +395,8 @@ export async function autopilotTick(now: Date = new Date()): Promise<TickResult>
   await runHealthCheck(now).catch((error) => console.error("Health check failed", error));
   // Once a day: new gaming campaigns on Content Rewards, emailed to the operator.
   await runCampaignScout(now).catch((error) => console.error("Campaign scout failed", error));
+  // Footage waiting with no worker on it: start the footage worker again.
+  await nudgeFootageWorker(now).catch((error) => console.error("Footage worker nudge failed", error));
   const result = await tick(now);
   // Idle runs report the Flow queue, so a stuck clip and its reason show in the run's log.
   if (result.action === "idle") {
@@ -560,8 +603,23 @@ async function tick(now: Date): Promise<TickResult> {
         await log("info", "dispatched", message, ids);
         return { action: "dispatched", message, more: true, swept, ...ids };
       }
+      if (work.kind === "footage") {
+        const plan = await planFootage(project.id, now);
+        const message = `${label(project)}: footage: ${plan.note}.`;
+        await log("info", "footage", message, ids);
+        return { action: "planned", message, more: true, swept, ...ids };
+      }
       if (work.kind === "fill") {
-        const result = await fillSceneAssets(work.sceneId, { visualSource: autopilotVisualSource(channel.autopilotVisualSource), voiceOnly: channel.flowOnly });
+        const videoOnly = !channel.flowOnly && videoOnlyEnabled();
+        const result = await fillSceneAssets(work.sceneId, {
+          visualSource: autopilotVisualSource(channel.autopilotVisualSource, videoOnly),
+          voiceOnly: channel.flowOnly,
+          ...(videoOnly ? { videoOnly } : {}),
+        });
+        if (result.noVideo) {
+          const message = await switchTopic(project, channel);
+          return { action: "replanned", message, more: true, swept, ...ids };
+        }
         if (result.errors.length) {
           const message = result.errors.join("; ");
           throw result.providerOnly ? new PipelineError("PROVIDER", message) : new Error(message);
@@ -575,7 +633,7 @@ async function tick(now: Date): Promise<TickResult> {
       await log("info", "scripted", message, ids);
       return { action: "scripted", message, more: true, swept, ...ids };
     } catch (error) {
-      const step = work.kind === "flowscenes" || work.kind === "flowretry" ? "Flow shot list" : work.kind === "flowplan" ? "Flow clip plan" : work.kind === "dispatch" ? "Render dispatch" : work.kind === "fill" ? "Asset generation" : work.kind === "package" ? "Creator Labs" : "Script writing";
+      const step = work.kind === "footage" ? "Footage search" : work.kind === "flowscenes" || work.kind === "flowretry" ? "Flow shot list" : work.kind === "flowplan" ? "Flow clip plan" : work.kind === "dispatch" ? "Render dispatch" : work.kind === "fill" ? "Asset generation" : work.kind === "package" ? "Creator Labs" : "Script writing";
       if (isProviderError(error)) {
         const message = await postpone(project, step, error, now);
         return { action: "waiting", message, more: true, swept, ...ids };

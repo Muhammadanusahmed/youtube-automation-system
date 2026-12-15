@@ -235,3 +235,52 @@ describe("Pollinations fallback", () => {
     vi.unstubAllEnvs();
   });
 });
+
+describe("video only", () => {
+  const scene = {
+    ...complete(0),
+    imageUrl: null,
+    projectId: "p1",
+    narrationText: "Vice City is back, bigger than ever",
+    visualPrompt: "neon Miami skyline at night",
+    stockQuery: null,
+    visualSource: "POLLINATIONS",
+    project: { id: "p1", status: "SCRIPTED", format: "SHORT", topic: "GTA 6 Vice City map", title: null, channel: {} },
+  };
+
+  beforeEach(() => {
+    visuals.findStockVisual.mockReset();
+    visuals.generatePollinationsImage.mockReset();
+    db.scene.findUnique.mockResolvedValue(scene);
+    db.scene.update.mockResolvedValue({});
+    db.scene.findMany.mockResolvedValue([]);
+    db.videoProject.updateMany.mockResolvedValue({ count: 1 });
+  });
+
+  it("tries several search phrases for a clip, videos only", async () => {
+    visuals.findStockVisual.mockResolvedValueOnce(null).mockResolvedValueOnce({ kind: "video", url: "https://px/v.mp4", previewUrl: "https://px/v.jpg" });
+    await regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true });
+    expect(visuals.findStockVisual.mock.calls.map((c) => c[0])).toEqual(["Vice City is back", "neon Miami skyline at"]);
+    expect(visuals.findStockVisual.mock.calls[0][1]).toMatchObject({ videoOnly: true });
+    expect(db.scene.update.mock.calls[0][0].data).toMatchObject({ videoClipUrl: "https://px/v.mp4", stockQuery: "neon Miami skyline at" });
+    expect(visuals.generatePollinationsImage).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to a picture, even on an AI-image channel", async () => {
+    visuals.findStockVisual.mockResolvedValue(null);
+    await expect(regenerateSceneVisual("scene_0", { source: "POLLINATIONS", videoOnly: true })).rejects.toThrow(/No video clip found for scene 1/);
+    expect(visuals.findStockVisual).toHaveBeenCalledTimes(3);
+    expect(visuals.generatePollinationsImage).not.toHaveBeenCalled();
+    expect(db.scene.update).not.toHaveBeenCalled();
+  });
+
+  it("tells the autopilot when a scene has no video", async () => {
+    visuals.findStockVisual.mockResolvedValue(null);
+    db.scene.findUnique.mockImplementation(async (args: { include?: { project?: { select?: unknown } } }) =>
+      args.include?.project && "select" in args.include.project ? { ...scene, voiceAudioUrl: "a", project: { channel: { flowOnly: false } } } : scene,
+    );
+    const { fillSceneAssets } = await import("./pipeline");
+    const result = await fillSceneAssets("scene_0", { visualSource: "PEXELS", videoOnly: true });
+    expect(result).toMatchObject({ noVideo: true, generated: [] });
+  });
+});

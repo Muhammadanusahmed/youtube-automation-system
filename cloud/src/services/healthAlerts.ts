@@ -67,7 +67,7 @@ export const ERROR_PATTERNS: ErrorPattern[] = [
     key: "images",
     test: /pollinations|pexels/i,
     title: "Image service fail ho rahi hai",
-    fix: "Pollinations limit par hai. pollinations.ai par free token bana kar POLLINATIONS_TOKEN Vercel mein daalein, ya channel ka visual source Pexels kar dein (PEXELS_API_KEY).",
+    fix: "Pollinations limit par hai. pollinations.ai par free token bana kar POLLINATIONS_TOKEN Vercel mein daalein, ya channel ka visual source Stock video kar dein (PIXABAY_API_KEY ya PEXELS_API_KEY).",
   },
   {
     key: "github",

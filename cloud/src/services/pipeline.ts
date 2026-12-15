@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { growthBrief } from "./growthGoal";
 import { Prisma, type Scene } from "@/generated/prisma/client";
 import { AiClipStatus, ProjectStatus, VisualSource } from "@/generated/prisma/enums";
-import { optionalEnv } from "@/lib/env";
 import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { EDITABLE_STATUSES, RENDERABLE_STATUSES } from "@/lib/statuses";
@@ -11,7 +10,8 @@ import { dispatchRenderWorkflow } from "./renderDispatcher";
 import { estimateSpeechSeconds, generateScript } from "./scriptGenerator";
 import { DEFAULT_VOICE, synthesizeSpeech } from "./ttsGenerator";
 import { voiceForLanguage } from "@/lib/voices";
-import { canvasFor, findStockVisual, generatePollinationsImage } from "./visualFetcher";
+import { canvasFor, findStockVisual, generatePollinationsImage, stockConfigured } from "./visualFetcher";
+import { footagePending } from "./footageContract";
 
 /**
  * Database-aware orchestration used by the studio's API routes (and later by the runner).
@@ -36,9 +36,9 @@ export function pinterestPending(scene: Partial<Pick<Scene, "aiClipEngine" | "ai
 }
 
 /** What fillSceneAssets would do for the scene; a pending Pinterest search needs no visual work. */
-export function sceneNeedsFill(scene: SceneAssets & Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus">>): boolean {
+export function sceneNeedsFill(scene: SceneAssets & Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipUpdatedAt">>): boolean {
   if (!scene.voiceAudioUrl) return true;
-  return !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene);
+  return !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene);
 }
 
 export function sceneHasAssets(scene: SceneAssets): boolean {
@@ -211,6 +211,25 @@ export interface VisualRequest {
   visualPrompt?: string;
   /** New stock search phrase (Pexels, Pinterest). Saved on the scene. */
   stockQuery?: string;
+  /** Real video only (autopilot): no AI image and no stock photo, ever. */
+  videoOnly?: boolean;
+}
+
+/** No video clip exists for the scene: the autopilot drops the topic for another one. */
+export class NoVideoError extends PipelineError {
+  constructor(message: string) {
+    super("CONFLICT", message);
+    this.name = "NoVideoError";
+  }
+}
+
+/** Search phrases for a scene's stock video, most specific first. */
+export function stockQueries(scene: { stockQuery: string | null; narrationText: string; visualPrompt: string | null }, topic: string, typed?: string): string[] {
+  const words = (text: string, n: number) => text.replace(/[^\p{L}\p{N} ]+/gu, " ").split(/\s+/).filter(Boolean).slice(0, n).join(" ");
+  const list = typed?.trim()
+    ? [typed.trim()]
+    : [scene.stockQuery?.trim(), words(scene.narrationText, 4), scene.visualPrompt ? words(scene.visualPrompt, 4) : "", words(topic, 3)];
+  return [...new Set(list.filter((q): q is string => Boolean(q)))];
 }
 
 const IMAGE_EXTENSIONS: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
@@ -242,7 +261,7 @@ export async function regenerateSceneVisual(sceneId: string, request: VisualRequ
       minDurationSeconds: scene.durationSeconds,
       excludeUrls: [scene.videoClipUrl, scene.imageUrl].filter((u): u is string => Boolean(u)),
     });
-    if (!stock) throw new PipelineError("PROVIDER", `Pexels has no ${canvas.orientation} results for "${query}".`);
+    if (!stock) throw new PipelineError("PROVIDER", `The stock library has no ${canvas.orientation} results for "${query}".`);
     return {
       stockQuery: query,
       visualSource: VisualSource.PEXELS,
@@ -273,7 +292,7 @@ export async function regenerateSceneVisual(sceneId: string, request: VisualRequ
     try {
       return await generateImage();
     } catch (error) {
-      if (request.visualPrompt?.trim() || !(error instanceof PipelineError) || error.code !== "PROVIDER" || !optionalEnv("PEXELS_API_KEY")) throw error;
+      if (request.visualPrompt?.trim() || !(error instanceof PipelineError) || error.code !== "PROVIDER" || !stockConfigured()) throw error;
       try {
         return await pexels();
       } catch {
@@ -301,6 +320,23 @@ export async function regenerateSceneVisual(sceneId: string, request: VisualRequ
       aiClipRequestId: null,
       aiClipUpdatedAt: new Date(),
     };
+  } else if (request.videoOnly) {
+    // Real video only: try a few search phrases for a stock clip, and never make or use a picture.
+    const queries = stockQueries(scene, project.title?.trim() || project.topic, request.stockQuery);
+    let found: Awaited<ReturnType<typeof findStockVisual>> = null;
+    let used = queries[0];
+    for (const q of queries) {
+      found = await findStockVisual(q, {
+        orientation: canvas.orientation,
+        minDurationSeconds: scene.durationSeconds,
+        excludeUrls: [scene.videoClipUrl, scene.imageUrl].filter((u): u is string => Boolean(u)),
+        videoOnly: true,
+      });
+      used = q;
+      if (found) break;
+    }
+    if (!found || found.kind !== "video") throw new NoVideoError(`No video clip found for scene ${scene.sceneIndex + 1} (searched: ${queries.join("; ")}).`);
+    data = { stockQuery: used, visualSource: VisualSource.PEXELS, videoClipUrl: found.url, imageUrl: found.previewUrl };
   } else if (source === VisualSource.PEXELS) {
     data = await pexels();
   } else {
@@ -323,13 +359,18 @@ export interface SceneFillResult {
   errors: string[];
   /** Every error came from an outside service (outage, quota, payment wall), so retrying later may work. */
   providerOnly?: boolean;
+  /** No video clip exists for this scene (video-only fills). */
+  noVideo?: boolean;
 }
 
 /**
  * Fill whatever one scene is missing (voice, then visual). The studio calls this scene by scene
  * so each request stays well inside a serverless time limit and the operator sees progress.
  */
-export async function fillSceneAssets(sceneId: string, options: { visualSource?: VisualRequest["source"]; voiceOnly?: boolean } = {}): Promise<SceneFillResult> {
+export async function fillSceneAssets(
+  sceneId: string,
+  options: { visualSource?: VisualRequest["source"]; voiceOnly?: boolean; videoOnly?: boolean } = {},
+): Promise<SceneFillResult> {
   const scene = await prisma.scene.findUnique({ where: { id: sceneId }, include: { project: { select: { channel: { select: { flowOnly: true } } } } } });
   if (!scene) throw new PipelineError("NOT_FOUND", `Scene ${sceneId} not found.`);
   const voiceOnly = options.voiceOnly || scene.project.channel.flowOnly;
@@ -350,11 +391,12 @@ export async function fillSceneAssets(sceneId: string, options: { visualSource?:
     }
   }
   // Flow-only channels: Google Flow makes every visual, so only the voice is generated here.
-  if (!voiceOnly && !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene)) {
+  if (!voiceOnly && !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene)) {
     try {
-      await regenerateSceneVisual(sceneId, { source: options.visualSource });
+      await regenerateSceneVisual(sceneId, { source: options.visualSource, videoOnly: options.videoOnly });
       result.generated.push("visual");
     } catch (error) {
+      if (error instanceof NoVideoError) result.noVideo = true;
       fail("Visual", error);
     }
   }

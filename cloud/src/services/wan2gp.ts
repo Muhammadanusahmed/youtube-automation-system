@@ -40,11 +40,11 @@ export function clipResolution(format: "SHORT" | "LONG_FORM"): { width: number; 
 }
 
 /** Engines whose clips are made by a worker that polls this app. */
-export type WorkerEngine = "WAN2GP" | "PINTEREST" | "FLOW";
+export type WorkerEngine = "WAN2GP" | "PINTEREST" | "FLOW" | "FOOTAGE";
 
 /** Rows queued before aiClipEngine existed have it null and belong to Wan2GP. */
 function engineOf(aiClipEngine: string | null): WorkerEngine | "MUAPI" {
-  return aiClipEngine === "PINTEREST" || aiClipEngine === "MUAPI" || aiClipEngine === "FLOW" ? aiClipEngine : "WAN2GP";
+  return aiClipEngine === "PINTEREST" || aiClipEngine === "MUAPI" || aiClipEngine === "FLOW" || aiClipEngine === "FOOTAGE" ? aiClipEngine : "WAN2GP";
 }
 
 function engineFilter(engine: WorkerEngine) {
@@ -174,10 +174,15 @@ export async function claimNextClip(now = new Date(), engine: WorkerEngine = "WA
     return {
       sceneId: scene.id,
       claimedAt: now.toISOString(),
-      prompt: ((p: string) => (engine === "FLOW" ? flowPrompt(p, scene.project.channel.mascotLook) : p))(
-        scene.aiClipPrompt?.trim() || (engine === "PINTEREST" ? scene.stockQuery?.trim() || scene.narrationText : clipPromptFor(scene)),
-      ),
-      ...clipResolution(scene.project.format),
+      // Footage: the prompt is the planner's JSON spec (source video and section), passed as is.
+      prompt:
+        engine === "FOOTAGE"
+          ? (scene.aiClipPrompt ?? "")
+          : ((p: string) => (engine === "FLOW" ? flowPrompt(p, scene.project.channel.mascotLook) : p))(
+              scene.aiClipPrompt?.trim() || (engine === "PINTEREST" ? scene.stockQuery?.trim() || scene.narrationText : clipPromptFor(scene)),
+            ),
+      // Real footage is cut at the render's full size; AI models work at their own.
+      ...(engine === "FOOTAGE" ? (scene.project.format === "SHORT" ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 }) : clipResolution(scene.project.format)),
       durationSeconds: scene.durationSeconds,
       // Flow-only channels: Flow creates the visual from the prompt; an earlier image is never used.
       imageUrl: engine === "FLOW" && scene.project.channel.flowOnly ? null : scene.imageUrl,
@@ -219,7 +224,9 @@ export async function completeClip(report: ClipReport, engine: WorkerEngine = "W
           aiClipUpdatedAt: new Date(),
           videoClipUrl: publicObjectUrl(clipPath(scene.project.id, scene.id, claimedAt, engine)),
           // Flow clips keep the scene's source: the clip animates that very image.
-          ...(engine === "FLOW" ? {} : { visualSource: engine === "PINTEREST" ? VisualSource.PINTEREST : VisualSource.WAN2GP }),
+          ...(engine === "FLOW"
+            ? {}
+            : { visualSource: engine === "PINTEREST" ? VisualSource.PINTEREST : engine === "FOOTAGE" ? VisualSource.PEXELS : VisualSource.WAN2GP }),
         }
       : { aiClipStatus: AiClipStatus.FAILED, aiClipError: report.error.slice(0, 2000), aiClipUpdatedAt: new Date() },
   });

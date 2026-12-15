@@ -30,6 +30,15 @@ describe("buildYouTubeMetadata", () => {
     expect(meta.status).toEqual({ privacyStatus: "public", selfDeclaredMadeForKids: false, containsSyntheticMedia: true });
   });
 
+  it("credits other creators' footage before the hashtags", () => {
+    const spec = JSON.stringify({ videoId: "aaaaaaaaaaa", start: 1, end: 5, focusX: 0.5, credit: "Gamer (https://youtube.com/@gamer)", license: "cc-by" });
+    const scene = { sceneIndex: 0, durationSeconds: 4, aiClipEngine: "FOOTAGE", aiClipStatus: null, aiClipPrompt: spec, videoClipUrl: "clip.mp4" };
+    const meta = buildYouTubeMetadata(base, [scene, { ...scene, sceneIndex: 1 }], channel, NOW);
+    expect(meta.snippet.description).toBe(
+      "The night shift, explained.\n\nFootage: Gamer (https://youtube.com/@gamer), https://youtu.be/aaaaaaaaaaa, licensed under Creative Commons Attribution (CC BY).\n\n#Shorts",
+    );
+  });
+
   it("schedules future posts as private with publishAt", () => {
     const scheduledFor = new Date("2026-10-02T12:30:00Z");
     const meta = buildYouTubeMetadata({ ...base, scheduledFor }, [], channel, NOW);

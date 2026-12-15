@@ -257,7 +257,7 @@ export function ChannelForm({ channelId, initial, youtubeConnected }: { channelI
               <Field id="autopilotVisualSource" label="Visuals">
                 <Select id="autopilotVisualSource" name="autopilotVisualSource" defaultValue={initial?.autopilotVisualSource === "PEXELS" || initial?.autopilotVisualSource === "PINTEREST" ? initial.autopilotVisualSource : "POLLINATIONS"}>
                   <option value="POLLINATIONS">AI images (Pollinations)</option>
-                  <option value="PEXELS">Stock B-roll (Pexels)</option>
+                  <option value="PEXELS">Stock video (Pixabay / Pexels)</option>
                   <option value="PINTEREST">Pinterest video Pins (worker)</option>
                 </Select>
                 <FieldHint>

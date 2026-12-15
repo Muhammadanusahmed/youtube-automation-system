@@ -81,6 +81,15 @@ describe("claimNextClip", () => {
     expect(db.scene.findFirst.mock.calls[0][0].where.AND[0]).toEqual({ aiClipEngine: "PINTEREST" });
   });
 
+  it("hands the footage worker its spec as is, at the render's full size", async () => {
+    const spec = JSON.stringify({ videoId: "aaaaaaaaaaa", start: 1, end: 5, focusX: 0.5, credit: "x", license: "cc-by" });
+    db.scene.findFirst.mockResolvedValue({ ...SCENE, aiClipEngine: "FOOTAGE", aiClipPrompt: spec });
+    db.scene.updateMany.mockResolvedValue({ count: 1 });
+    const job = await claimNextClip(NOW, "FOOTAGE");
+    expect(job).toMatchObject({ prompt: spec, width: 1080, height: 1920 });
+    expect(db.scene.findFirst.mock.calls[0][0].where.AND[0]).toEqual({ aiClipEngine: "FOOTAGE" });
+  });
+
   it("counts claimable Pinterest searches without claiming them", async () => {
     db.scene.count.mockResolvedValue(2);
     expect(await countClaimableClips("PINTEREST", NOW)).toBe(2);
