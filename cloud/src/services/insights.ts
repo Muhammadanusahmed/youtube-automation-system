@@ -2,7 +2,7 @@ import { ProjectStatus } from "@/generated/prisma/enums";
 import { ensureCreatorSchema } from "@/lib/ensureSchema";
 import { prisma } from "@/lib/prisma";
 import { MomentsSchema } from "./clipContract";
-import { fetchVideoRetention, hasAnalyticsScope, type VideoRetention } from "./monetization";
+import { fetchAudience, fetchVideoRetention, hasAnalyticsScope, type Audience, type VideoRetention } from "./monetization";
 import { getChannelAccessToken } from "./youtube";
 
 /**
@@ -153,14 +153,19 @@ export async function loadChannelInsights(channelId: string, now: Date = new Dat
   let retention: VideoRetention[] | undefined;
   let retentionNote: string | null = null;
   if (!channel.oauthRefreshTokenEnc) retentionNote = "Connect this channel to YouTube to see retention.";
-  else if (!hasAnalyticsScope(channel)) retentionNote = "Reconnect YouTube on the channel page to allow Analytics; then watch % and subscribers per video show here.";
-  else {
-    retention = await fetchVideoRetention(await getChannelAccessToken(channel), now).catch((error) => {
-      retentionNote = `YouTube Analytics didn't answer: ${error instanceof Error ? error.message : String(error)}`;
-      return undefined;
-    });
+  else if (!hasAnalyticsScope(channel)) retentionNote = "Reconnect YouTube on the channel page to allow Analytics; then watch %, subscribers per video and your audience show here.";
+  let audience: Audience | null = null;
+  if (!retentionNote) {
+    const token = await getChannelAccessToken(channel);
+    [retention, audience] = await Promise.all([
+      fetchVideoRetention(token, now).catch((error) => {
+        retentionNote = `YouTube Analytics didn't answer: ${error instanceof Error ? error.message : String(error)}`;
+        return undefined;
+      }),
+      fetchAudience(token, now).catch(() => null),
+    ]);
   }
-  return { channel, retentionNote, ...(await channelInsights(channelId, now, retention)) };
+  return { channel, retentionNote, audience, ...(await channelInsights(channelId, now, retention)) };
 }
 
 /**

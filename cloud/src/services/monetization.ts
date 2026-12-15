@@ -228,3 +228,77 @@ export function describeProgress(tiers: TierProgress[]): string {
     })
     .join("\n");
 }
+
+export interface AudienceShare {
+  key: string;
+  label: string;
+  pct: number;
+}
+
+/** Who watches and how they find the channel, last 28 days (YouTube Analytics). */
+export interface Audience {
+  trafficSources: AudienceShare[];
+  countries: AudienceShare[];
+  ages: AudienceShare[];
+  usPct: number | null;
+}
+
+const TRAFFIC_LABELS: Record<string, string> = {
+  SHORTS: "Shorts feed",
+  YT_SEARCH: "YouTube search",
+  BROWSE: "Home & browse",
+  SUBSCRIBER: "Subscribers",
+  RELATED_VIDEO: "Suggested videos",
+  YT_CHANNEL: "Channel page",
+  EXT_URL: "Outside YouTube",
+  NOTIFICATION: "Notifications",
+  PLAYLIST: "Playlists",
+  HASHTAGS: "Hashtag pages",
+  SOUND_PAGE: "Sound pages",
+  NO_LINK_OTHER: "Direct / unknown",
+  YT_OTHER_PAGE: "Other YouTube pages",
+  END_SCREEN: "End screens",
+};
+
+/** Views by key turned into percentages, biggest first, at most `limit`. */
+export function toShares(rows: Array<[string, number]>, label: (key: string) => string, limit = 6): AudienceShare[] {
+  const total = rows.reduce((s, [, v]) => s + (Number(v) || 0), 0);
+  if (!total) return [];
+  return rows
+    .map(([key, v]) => ({ key, label: label(key), pct: Math.round(((Number(v) || 0) / total) * 1000) / 10 }))
+    .sort((a, b) => b.pct - a.pct)
+    .slice(0, limit);
+}
+
+export async function fetchAudience(token: string, now: Date): Promise<Audience> {
+  const base = { ids: "channel==MINE", startDate: day(new Date(now.getTime() - 28 * 86_400_000)), endDate: day(now) };
+  const report = async (params: Record<string, string>, what: string) => {
+    const body = await getJson(`https://youtubeanalytics.googleapis.com/v2/reports?${new URLSearchParams({ ...base, ...params })}`, token, what);
+    return (body.rows as Array<[string, number]> | undefined) ?? [];
+  };
+  const [traffic, countries, ages] = await Promise.all([
+    report({ metrics: "views", dimensions: "insightTrafficSourceType" }, "traffic sources"),
+    report({ metrics: "views", dimensions: "country", sort: "-views", maxResults: "25" }, "countries"),
+    // viewerPercentage per age group already sums to 100 across groups.
+    report({ metrics: "viewerPercentage", dimensions: "ageGroup" }, "age groups").catch(() => [] as Array<[string, number]>),
+  ]);
+  const countryShares = toShares(countries, (k) => k, 25);
+  return {
+    trafficSources: toShares(traffic, (k) => TRAFFIC_LABELS[k] ?? k.replace(/_/g, " ").toLowerCase()),
+    countries: countryShares.slice(0, 6),
+    ages: toShares(ages, (k) => k.replace(/^age/, "").replace("-", "–")),
+    usPct: countryShares.length ? (countryShares.find((c) => c.key === "US")?.pct ?? 0) : null,
+  };
+}
+
+/** One paragraph for the analyst prompt. */
+export function describeAudience(a: Audience): string {
+  const list = (xs: AudienceShare[]) => xs.map((x) => `${x.label} ${x.pct}%`).join(", ");
+  return [
+    a.trafficSources.length ? `Where views came from (28 days): ${list(a.trafficSources)}.` : "",
+    a.countries.length ? `Top countries: ${list(a.countries)}.` : "",
+    a.ages.length ? `Viewer ages: ${list(a.ages)}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}

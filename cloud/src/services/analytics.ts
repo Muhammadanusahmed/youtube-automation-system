@@ -4,6 +4,7 @@ import { ProjectStatus } from "@/generated/prisma/enums";
 import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { generateGeminiJson, parseJsonText, sanitizeSchema, type GeminiClient } from "./gemini";
+import { describeAudience, fetchAudience, fetchVideoRetention, hasAnalyticsScope, type VideoRetention } from "./monetization";
 import { getChannelAccessToken } from "./youtube";
 
 /**
@@ -84,11 +85,15 @@ export interface PerformanceRow {
   viewCount: number;
   likeCount: number | null;
   commentCount: number | null;
+  /** From YouTube Analytics, when the channel allows it. */
+  avgViewedPct?: number | null;
+  subsGained?: number | null;
+  youtubeVideoId?: string | null;
 }
 
 /** Rank by views per day since publishing, so older videos don't win just by age. */
 export function rankPerformance(
-  videos: Array<{ title: string | null; topic: string; format: string; publishedAt: Date | null; viewCount: number | null; likeCount: number | null; commentCount: number | null }>,
+  videos: Array<{ title: string | null; topic: string; format: string; publishedAt: Date | null; viewCount: number | null; likeCount: number | null; commentCount: number | null; youtubeVideoId?: string | null }>,
   now: Date,
 ): PerformanceRow[] {
   return videos
@@ -102,6 +107,7 @@ export function rankPerformance(
         viewCount: v.viewCount!,
         likeCount: v.likeCount,
         commentCount: v.commentCount,
+        youtubeVideoId: v.youtubeVideoId ?? null,
       };
     })
     .sort((a, b) => b.viewsPerDay - a.viewsPerDay);
@@ -117,9 +123,11 @@ const NotesSchema = z.object({
 const NOTES_JSON_SCHEMA = sanitizeSchema(z.toJSONSchema(NotesSchema));
 
 const row = (r: PerformanceRow) =>
-  `- "${r.title}" (${r.format === "SHORT" ? "Short" : "long-form"}): ${r.viewsPerDay} views/day, ${r.viewCount} views, ${r.likeCount ?? "?"} likes, ${r.commentCount ?? "?"} comments`;
+  `- "${r.title}" (${r.format === "SHORT" ? "Short" : "long-form"}): ${r.viewsPerDay} views/day, ${r.viewCount} views, ${r.likeCount ?? "?"} likes, ${r.commentCount ?? "?"} comments` +
+  (r.avgViewedPct != null ? `, ${r.avgViewedPct}% watched` : "") +
+  (r.subsGained != null ? `, ${r.subsGained} subscribers gained` : "");
 
-export function buildLearningPrompt(channel: Pick<Channel, "niche" | "targetAudience">, ranked: PerformanceRow[]) {
+export function buildLearningPrompt(channel: Pick<Channel, "niche" | "targetAudience">, ranked: PerformanceRow[], audience?: string | null) {
   const top = ranked.slice(0, 5);
   const bottom = ranked.slice(-5).filter((r) => !top.includes(r));
   return {
@@ -128,9 +136,12 @@ export function buildLearningPrompt(channel: Pick<Channel, "niche" | "targetAudi
       "From the performance data, find what the stronger videos share that the weaker ones lack: subject, angle, title wording, specificity, emotional pull.",
       "Write lessons the channel's writer can apply to the next video. Be concrete; no generic advice like 'use good thumbnails'.",
       "Small numbers are noisy: state a pattern only when several videos support it.",
+      "When '% watched' and 'subscribers gained' are given, weigh them above raw views: for Shorts, a high share watched is what makes YouTube push a video.",
+      "If audience data is given, compare it with the target audience and say what to change to reach it (topics, wording, references, posting angle).",
     ].join("\n"),
     prompt: [
       channel.targetAudience?.trim() ? `Audience: ${channel.targetAudience.trim()}.` : "",
+      audience?.trim() ? `Audience data: ${audience.trim()}` : "",
       `Best performers:\n${top.map(row).join("\n")}`,
       bottom.length ? `Weakest performers:\n${bottom.map(row).join("\n")}` : "",
     ]
@@ -146,26 +157,30 @@ export function buildLearningPrompt(channel: Pick<Channel, "niche" | "targetAudi
 export async function learnFromPerformance(
   channel: Pick<Channel, "id" | "niche" | "targetAudience">,
   now: Date = new Date(),
-  options: { client?: GeminiClient } = {},
+  options: { client?: GeminiClient; retention?: VideoRetention[]; audience?: string | null } = {},
 ): Promise<string | null> {
   const videos = await prisma.videoProject.findMany({
     // Videos YouTube kept private never had a chance at views: they'd teach the wrong lessons.
     where: { channelId: channel.id, status: ProjectStatus.PUBLISHED, viewCount: { not: null }, youtubeLocked: false },
     orderBy: { publishedAt: "desc" },
     take: 60,
-    select: { title: true, topic: true, format: true, publishedAt: true, viewCount: true, likeCount: true, commentCount: true },
+    select: { title: true, topic: true, format: true, publishedAt: true, viewCount: true, likeCount: true, commentCount: true, youtubeVideoId: true },
   });
-  const ranked = rankPerformance(videos, now);
+  const byVideo = new Map((options.retention ?? []).map((r) => [r.videoId, r]));
+  const ranked = rankPerformance(videos, now).map((r) => {
+    const found = r.youtubeVideoId ? byVideo.get(r.youtubeVideoId) : undefined;
+    return found ? { ...r, avgViewedPct: found.avgViewedPct, subsGained: found.subsGained } : r;
+  });
   if (ranked.length < MIN_VIDEOS_TO_LEARN) return null;
 
-  const { system, prompt } = buildLearningPrompt(channel, ranked);
+  const { system, prompt } = buildLearningPrompt(channel, ranked, options.audience);
   const { value } = await generateGeminiJson({
     task: "Performance analysis",
     systemInstruction: system,
     prompt,
     responseJsonSchema: NOTES_JSON_SCHEMA,
     parse: (text) => NotesSchema.parse(parseJsonText(text)).notes.trim(),
-    ...options,
+    ...(options.client ? { client: options.client } : {}),
   });
   await prisma.channel.update({ where: { id: channel.id }, data: { performanceNotes: value, performanceNotesAt: now } });
   return value;
@@ -189,7 +204,15 @@ export async function findChannelToAnalyze(now: Date = new Date()) {
 export async function analyzeChannel(channel: Channel, now: Date = new Date()): Promise<{ updated: number; notes: string | null }> {
   try {
     const updated = await refreshChannelStats(channel, now);
-    const notes = await learnFromPerformance(channel, now);
+    // Watch % per video and who the viewers are, when the channel allowed YouTube Analytics.
+    let retention: VideoRetention[] | undefined;
+    let audience: string | null = null;
+    if (hasAnalyticsScope(channel)) {
+      const token = await getChannelAccessToken(channel);
+      retention = await fetchVideoRetention(token, now).catch(() => undefined);
+      audience = await fetchAudience(token, now).then(describeAudience).catch(() => null);
+    }
+    const notes = await learnFromPerformance(channel, now, { retention, audience });
     return { updated, notes };
   } finally {
     await prisma.channel.update({ where: { id: channel.id }, data: { performanceNotesAt: now } });

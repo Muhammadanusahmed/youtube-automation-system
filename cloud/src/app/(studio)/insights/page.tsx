@@ -3,6 +3,7 @@ import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import type { Audience, AudienceShare } from "@/services/monetization";
 import { prisma } from "@/lib/prisma";
 import { cn } from "@/lib/utils";
 import { loadChannelInsights, type InsightGroup } from "@/services/insights";
@@ -49,6 +50,50 @@ function GroupTable({ title, groups, hint }: { title: string; groups: InsightGro
   );
 }
 
+function ShareList({ title, shares, hint }: { title: string; shares: AudienceShare[]; hint: string }) {
+  return (
+    <div className="grid content-start gap-1.5">
+      <h3 className="text-sm font-semibold">{title}</h3>
+      <p className="text-xs text-muted-foreground">{hint}</p>
+      {shares.length === 0 ? <p className="text-sm text-muted-foreground">No data yet.</p> : null}
+      {shares.map((s) => (
+        <div key={s.key} className="grid gap-0.5 text-sm">
+          <div className="flex justify-between">
+            <span>{s.label}</span>
+            <span className="text-muted-foreground">{s.pct}%</span>
+          </div>
+          <div className="h-1.5 rounded bg-white/5">
+            <div className="h-1.5 rounded bg-primary" style={{ width: `${Math.min(100, s.pct)}%` }} />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Who watches and how they find the channel: the parts of YouTube Studio's analytics that steer what to make. */
+function AudienceCard({ audience }: { audience: Audience }) {
+  return (
+    <Card>
+      <CardContent className="grid gap-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-semibold">Audience, last 28 days</h2>
+          {audience.usPct !== null ? (
+            <span className="text-sm">
+              Views from the US: <span className={audience.usPct >= 40 ? "text-emerald-400" : "text-amber-400"}>{audience.usPct}%</span>
+            </span>
+          ) : null}
+        </div>
+        <div className="grid gap-6 md:grid-cols-3">
+          <ShareList title="How viewers find you" shares={audience.trafficSources} hint="Shorts feed high = YouTube is pushing you. Search high = titles match what people look for." />
+          <ShareList title="Countries" shares={audience.countries} hint="US views are worth the most; the writer aims topics at US viewers." />
+          <ShareList title="Ages" shares={audience.ages} hint="Viewers who were signed in." />
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default async function InsightsPage({ searchParams }: { searchParams: Promise<{ channel?: string }> }) {
   const { channel: wanted } = await searchParams;
   const channels = await prisma.channel.findMany({ where: { isActive: true }, orderBy: { name: "asc" }, select: { id: true, name: true, oauthRefreshTokenEnc: true } });
@@ -75,6 +120,7 @@ export default async function InsightsPage({ searchParams }: { searchParams: Pro
       ) : (
         <div className="grid gap-6">
           {data.retentionNote ? <p className="text-sm text-amber-400">{data.retentionNote}</p> : null}
+          {data.audience ? <AudienceCard audience={data.audience} /> : null}
           <div className="grid gap-6 lg:grid-cols-2">
             <GroupTable title="By source" groups={data.bySource} hint="Each clip creator, and the AI-made videos. Top row is what to make more of." />
             <GroupTable title="By length" groups={data.byLength} hint="Which video lengths hold viewers and get pushed." />
