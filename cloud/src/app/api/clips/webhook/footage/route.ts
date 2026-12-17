@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PipelineError } from "@/lib/errors";
 import { rejectUnlessRunner } from "@/lib/runnerAuth";
 import { ClipReportSchema, claimNextClip, completeClip } from "@/services/wan2gp";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * The footage worker (.github/workflows/footage-video.yml) claims the next scene waiting for real
@@ -19,6 +20,7 @@ const BodySchema = z.discriminatedUnion("action", [
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessRunner(request);
   if (denied) return denied;
+  await ensureFootageSchema();
   let payload: unknown;
   try {
     payload = await request.json();

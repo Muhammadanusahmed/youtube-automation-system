@@ -10,6 +10,16 @@ vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("./renderDispatcher", () => ({ dispatchRenderWorkflow }));
 const visuals = vi.hoisted(() => ({ generatePollinationsImage: vi.fn(), findStockVisual: vi.fn() }));
 vi.mock("./visualFetcher", async (importOriginal) => ({ ...(await importOriginal<object>()), ...visuals }));
+const library = vi.hoisted(() => ({ findSceneClip: vi.fn() }));
+vi.mock("./stockLibrary", () => library);
+const history = vi.hoisted(() => ({ bannedClips: vi.fn(), recordClipUse: vi.fn() }));
+vi.mock("./clipHistory", () => history);
+const rewrite = vi.hoisted(() => ({ rewriteSearchQueries: vi.fn(), rewriteNarration: vi.fn() }));
+vi.mock("./sceneRewrite", () => rewrite);
+const flow = vi.hoisted(() => ({ flowWorkerStatus: vi.fn() }));
+vi.mock("./flowWorker", async (importOriginal) => ({ ...(await importOriginal<object>()), ...flow }));
+const budget = vi.hoisted(() => ({ aiClipAllowed: vi.fn() }));
+vi.mock("./aiClipBudget", () => budget);
 
 import { PipelineError } from "@/lib/errors";
 import { assetStatusFor, dispatchCloudRender, generateProjectAssets, regenerateSceneAudio, regenerateSceneVisual, sceneNeedsFill } from "./pipeline";
@@ -245,37 +255,81 @@ describe("video only", () => {
     visualPrompt: "neon Miami skyline at night",
     stockQuery: null,
     visualSource: "POLLINATIONS",
-    project: { id: "p1", status: "SCRIPTED", format: "SHORT", topic: "GTA 6 Vice City map", title: null, channel: {} },
+    plan: { visualMode: "find", searchQueries: ["miami neon night", "palm trees city night"] },
+    aiClipEngine: null,
+    aiClipStatus: null,
+    project: { id: "p1", status: "SCRIPTED", format: "SHORT", topic: "GTA 6 Vice City map", title: null, channel: { language: "en" } },
   };
+  const clip = { key: "pexels:7", source: "pexels", url: "https://px/v.mp4", previewUrl: "https://px/v.jpg", credit: "Video by A on Pexels", hasAudio: true, rank: 0 };
+  const none = { clip: null, query: null, errors: [], calls: 6 };
 
   beforeEach(() => {
     visuals.findStockVisual.mockReset();
     visuals.generatePollinationsImage.mockReset();
+    library.findSceneClip.mockReset();
+    history.bannedClips.mockReset().mockResolvedValue(new Set(["pexels:1"]));
+    history.recordClipUse.mockReset().mockResolvedValue(undefined);
+    rewrite.rewriteSearchQueries.mockReset();
+    rewrite.rewriteNarration.mockReset();
+    flow.flowWorkerStatus.mockReset().mockResolvedValue({ ready: false });
+    budget.aiClipAllowed.mockReset().mockResolvedValue(true);
     db.scene.findUnique.mockResolvedValue(scene);
     db.scene.update.mockResolvedValue({});
     db.scene.findMany.mockResolvedValue([]);
     db.videoProject.updateMany.mockResolvedValue({ count: 1 });
   });
 
-  it("tries several search phrases for a clip, videos only", async () => {
-    visuals.findStockVisual.mockResolvedValueOnce(null).mockResolvedValueOnce({ kind: "video", url: "https://px/v.mp4", previewUrl: "https://px/v.jpg" });
+  it("searches the plan's phrases first, skips banned clips and records the one it uses", async () => {
+    library.findSceneClip.mockResolvedValue({ clip, query: "miami neon night", errors: [], calls: 6 });
     await regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true });
-    expect(visuals.findStockVisual.mock.calls.map((c) => c[0])).toEqual(["Vice City is back", "neon Miami skyline at"]);
-    expect(visuals.findStockVisual.mock.calls[0][1]).toMatchObject({ videoOnly: true });
-    expect(db.scene.update.mock.calls[0][0].data).toMatchObject({ videoClipUrl: "https://px/v.mp4", stockQuery: "neon Miami skyline at" });
+    const [queries, options] = library.findSceneClip.mock.calls[0];
+    expect(queries.slice(0, 2)).toEqual(["miami neon night", "palm trees city night"]);
+    expect(options.banned).toEqual(new Set(["pexels:1"]));
+    expect(history.recordClipUse).toHaveBeenCalledWith({ projectId: "p1", sceneId: "scene_0", clipKey: "pexels:7" });
+    expect(db.scene.update.mock.calls.at(-1)![0].data).toMatchObject({ videoClipUrl: "https://px/v.mp4", clipKey: "pexels:7", clipHasAudio: true, stockQuery: "miami neon night" });
     expect(visuals.generatePollinationsImage).not.toHaveBeenCalled();
   });
 
-  it("never falls back to a picture, even on an AI-image channel", async () => {
-    visuals.findStockVisual.mockResolvedValue(null);
+  it("asks Google Flow for a planned generated shot when a worker is ready", async () => {
+    db.scene.findUnique.mockResolvedValue({ ...scene, plan: { visualMode: "generate" } });
+    flow.flowWorkerStatus.mockResolvedValue({ ready: true });
+    await regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true });
+    expect(library.findSceneClip).not.toHaveBeenCalled();
+    expect(db.scene.update.mock.calls[0][0].data).toMatchObject({ aiClipEngine: "FLOW", aiClipStatus: "QUEUED", imageUrl: null });
+  });
+
+  it("rewrites the searches, then the narration, before giving up; never a picture", async () => {
+    library.findSceneClip.mockResolvedValue(none);
+    rewrite.rewriteSearchQueries.mockResolvedValue(["neon street night"]);
+    rewrite.rewriteNarration.mockResolvedValue({ narration: "Miami's neon streets are calling again", searchQueries: ["miami street night"] });
     await expect(regenerateSceneVisual("scene_0", { source: "POLLINATIONS", videoOnly: true })).rejects.toThrow(/No video clip found for scene 1/);
-    expect(visuals.findStockVisual).toHaveBeenCalledTimes(3);
+    expect(library.findSceneClip).toHaveBeenCalledTimes(3);
+    expect(library.findSceneClip.mock.calls[1][0]).toEqual(["neon street night"]);
+    expect(library.findSceneClip.mock.calls[2][0]).toEqual(["miami street night"]);
+    const saved = db.scene.update.mock.calls.at(-1)![0].data;
+    expect(saved).toMatchObject({ narrationText: "Miami's neon streets are calling again", voiceAudioUrl: null });
     expect(visuals.generatePollinationsImage).not.toHaveBeenCalled();
-    expect(db.scene.update).not.toHaveBeenCalled();
+  });
+
+  it("uses a generated clip when the rewritten searches find nothing", async () => {
+    library.findSceneClip.mockResolvedValue(none);
+    rewrite.rewriteSearchQueries.mockResolvedValue(["neon street night"]);
+    flow.flowWorkerStatus.mockResolvedValue({ ready: true });
+    await regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true });
+    expect(rewrite.rewriteNarration).not.toHaveBeenCalled();
+    expect(db.scene.update.mock.calls.at(-1)![0].data).toMatchObject({ aiClipEngine: "FLOW", aiClipStatus: "QUEUED" });
+  });
+
+  it("waits for the libraries when every one of them failed", async () => {
+    library.findSceneClip.mockResolvedValue({ clip: null, query: null, errors: ["a", "b"], calls: 2 });
+    await expect(regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true })).rejects.toMatchObject({ code: "PROVIDER" });
+    expect(rewrite.rewriteSearchQueries).not.toHaveBeenCalled();
   });
 
   it("tells the autopilot when a scene has no video", async () => {
-    visuals.findStockVisual.mockResolvedValue(null);
+    library.findSceneClip.mockResolvedValue(none);
+    rewrite.rewriteSearchQueries.mockResolvedValue(["x"]);
+    rewrite.rewriteNarration.mockResolvedValue({ narration: "y", searchQueries: ["z"] });
     db.scene.findUnique.mockImplementation(async (args: { include?: { project?: { select?: unknown } } }) =>
       args.include?.project && "select" in args.include.project ? { ...scene, voiceAudioUrl: "a", project: { channel: { flowOnly: false } } } : scene,
     );

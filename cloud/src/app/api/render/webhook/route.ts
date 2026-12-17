@@ -3,6 +3,7 @@ import { PipelineError } from "@/lib/errors";
 import { rejectUnlessRunner } from "@/lib/runnerAuth";
 import { RenderEventSchema } from "@/services/renderContract";
 import { handleRenderEvent } from "@/services/renderJob";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * Called only by the GitHub Actions render worker, authenticated with
@@ -13,6 +14,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessRunner(request);
   if (denied) return denied;
+  await ensureFootageSchema();
 
   let payload: unknown;
   try {

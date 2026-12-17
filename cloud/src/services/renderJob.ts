@@ -5,6 +5,8 @@ import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { createSignedUpload, maxObjectBytes, publicObjectUrl } from "@/lib/storage";
 import { sceneHasAssets } from "./pipeline";
+import { qualityGateApplies } from "./qualityGate";
+import { readPlan } from "./scenePlan";
 import type { AckResponse, RenderEvent, RenderJob, RenderedResponse, StartedResponse } from "./renderContract";
 import { buildYouTubeMetadata, getChannelAccessToken, wantedVisibility } from "./youtube";
 import { isLockedPrivate } from "./youtubeVisibility";
@@ -24,6 +26,21 @@ const STARTABLE: ProjectStatus[] = [
 
 export function renderObjectPath(projectId: string, runId: string): string {
   return `projects/${projectId}/renders/run-${runId}.mp4`;
+}
+
+export function thumbnailObjectPath(projectId: string, runId: string): string {
+  return `projects/${projectId}/renders/run-${runId}-thumbnail.jpg`;
+}
+
+const ThumbSchema = z.object({ thumbnailText: z.string().optional(), thumbnailScene: z.number().int().optional() });
+
+/** The script's thumbnail pick (scene and words), else the hook and the title's first words. */
+export function thumbnailPlan(script: unknown, title: string | null, sceneCount: number): { sceneIndex: number; text: string } {
+  const parsed = ThumbSchema.safeParse(script ?? {});
+  const pick = parsed.success ? parsed.data : {};
+  const sceneIndex = pick.thumbnailScene !== undefined && pick.thumbnailScene < sceneCount ? pick.thumbnailScene : 0;
+  const text = pick.thumbnailText?.trim() || (title ?? "").split(/\s+/).slice(0, 4).join(" ");
+  return { sceneIndex, text: text.slice(0, 40) };
 }
 
 const WordsSchema = z.array(z.object({ word: z.string(), startMs: z.number(), endMs: z.number() }));
@@ -73,6 +90,8 @@ async function onStarted(e: Extract<RenderEvent, { event: "started" }>): Promise
   if (claimed.count === 0) throw new PipelineError("CONFLICT", "Another run claimed this project first.");
 
   const upload = await createSignedUpload(renderObjectPath(e.projectId, e.runId), "video/mp4");
+  const thumb = thumbnailPlan(project.script, project.title, project.scenes.length);
+  const thumbUpload = thumb.text ? await createSignedUpload(thumbnailObjectPath(e.projectId, e.runId), "image/jpeg").catch(() => null) : null;
   const job: RenderJob = {
     projectId: project.id,
     format: project.format,
@@ -86,34 +105,60 @@ async function onStarted(e: Extract<RenderEvent, { event: "started" }>): Promise
         videoClipUrl: s.videoClipUrl,
         durationSeconds: s.durationSeconds,
         words: words.success ? words.data : [],
+        ...renderExtras(s),
       };
     }),
     brand: project.channel.brandFrame
       ? { name: project.channel.name, color: "#FFB703", avatarUrl: project.channel.brandAssets[0]?.imageUrl ?? null, cta: "Subscribe for a new story every day!" }
       : null,
     upload: { url: upload.url, method: upload.method, headers: upload.headers },
+    musicUrl: project.musicUrl || null,
+    thumbnail: thumbUpload ? { ...thumb, upload: { url: thumbUpload.url, method: thumbUpload.method, headers: thumbUpload.headers } } : null,
     maxBytes: maxObjectBytes(),
   };
   return { job };
 }
 
+/** What the editor needs from a scene besides its voice and picture. */
+export function renderExtras(s: { plan?: unknown; clipHasAudio?: boolean | null; clipStartSeconds?: number | null; sfxUrl?: string | null; videoClipUrl: string | null }) {
+  const plan = readPlan(s.plan);
+  return {
+    clipAudio: Boolean(s.videoClipUrl && s.clipHasAudio),
+    clipStartSeconds: s.clipStartSeconds ?? null,
+    sfxUrl: s.clipHasAudio ? null : (s.sfxUrl ?? null),
+    edit: plan.edit ?? null,
+    onScreenText: plan.onScreenText ?? null,
+    emphasis: plan.emphasis ?? [],
+  };
+}
+
 async function onRendered(e: Extract<RenderEvent, { event: "rendered" }>): Promise<RenderedResponse> {
   const project = await prisma.videoProject.findUnique({
     where: { id: e.projectId },
-    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, locked: true } } },
+    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, aiClipPrompt: true, locked: true, clipCredit: true, sfxCredit: true, clipHasAudio: true } } },
   });
   if (!project) throw new PipelineError("NOT_FOUND", `Project ${e.projectId} not found.`);
 
   const videoUrl = publicObjectUrl(renderObjectPath(e.projectId, e.runId));
   const done = await prisma.videoProject.updateMany({
     where: { id: e.projectId, status: ProjectStatus.RENDERING, renderRunId: e.runId },
-    data: { status: ProjectStatus.RENDERED, renderedVideoUrl: videoUrl, renderFinishedAt: new Date(), lastError: null },
+    data: {
+      status: ProjectStatus.RENDERED,
+      renderedVideoUrl: videoUrl,
+      renderFinishedAt: new Date(),
+      lastError: null,
+      // A new render is reviewed again before it may be published.
+      qualityScore: null,
+      ...(e.thumbnail ? { thumbnailUrl: publicObjectUrl(thumbnailObjectPath(e.projectId, e.runId)) } : {}),
+    },
   });
   // Idempotent for the same run: a retry after a lost response must still get publish instructions.
   const alreadyRecorded = project.status === ProjectStatus.RENDERED && project.renderRunId === e.runId;
   if (done.count === 0 && !alreadyRecorded) throw new PipelineError("CONFLICT", "This run no longer owns the project's render.");
 
   if (!project.channel.autoPublish || project.youtubeVideoId) return { videoUrl, publish: null };
+  // Autopilot videos are watched by Gemini first; the autopilot publishes them once they pass.
+  if (qualityGateApplies(project)) return { videoUrl, publish: null };
   // A Flow-only channel never uploads a render with a scene that isn't a finished Google Flow clip.
   if (project.channel.flowOnly && !project.scenes.every((s) => s.locked || isFlowClip(s))) return { videoUrl, publish: null };
   try {

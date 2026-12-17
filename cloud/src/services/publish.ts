@@ -1,7 +1,8 @@
 import { ProjectStatus } from "@/generated/prisma/enums";
 import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
-import { uploadVideoToYouTube } from "@/worker/youtubeUpload";
+import { setYouTubeThumbnail, uploadVideoToYouTube } from "@/worker/youtubeUpload";
+import { qualityGateEnabled, qualityMinScore } from "./qualityGate";
 import { buildYouTubeMetadata, getChannelAccessToken, wantedVisibility } from "./youtube";
 import { fetchVideoVisibility, isLockedPrivate } from "./youtubeVisibility";
 
@@ -38,7 +39,7 @@ async function downloadRendered(url: string): Promise<Uint8Array> {
 export async function publishRenderedProject(projectId: string, now: Date = new Date()): Promise<{ youtubeVideoId: string; locked: boolean }> {
   const project = await prisma.videoProject.findUnique({
     where: { id: projectId },
-    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, aiClipPrompt: true, locked: true } } },
+    include: { channel: true, scenes: { select: { sceneIndex: true, durationSeconds: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true, aiClipPrompt: true, locked: true, clipCredit: true, sfxCredit: true, clipHasAudio: true } } },
   });
   if (!project) throw new PipelineError("NOT_FOUND", `Project ${projectId} not found.`);
   if (project.youtubeVideoId) throw new PipelineError("CONFLICT", "This video is already on YouTube.");
@@ -67,6 +68,12 @@ export async function publishRenderedProject(projectId: string, now: Date = new 
     const metadata = buildYouTubeMetadata(project, project.scenes, project.channel, now);
     const bytes = await downloadRendered(project.renderedVideoUrl);
     const upload = await uploadVideoToYouTube({ bytes, metadata, accessToken });
+    // The thumbnail is a bonus: YouTube only takes custom thumbnails from verified channels.
+    if (project.thumbnailUrl) {
+      await fetch(project.thumbnailUrl, { signal: AbortSignal.timeout(30_000) })
+        .then(async (res) => (res.ok ? setYouTubeThumbnail({ videoId: upload.videoId, bytes: new Uint8Array(await res.arrayBuffer()), accessToken }) : undefined))
+        .catch((error) => console.error("Thumbnail not set", errorMessage(error)));
+    }
     // A fresh read wins over the upload response; neither is required for the publish to count.
     const visibility = (await fetchVideoVisibility(upload.videoId, accessToken).catch(() => null)) ?? upload.visibility;
     const locked = visibility ? isLockedPrivate(wantedVisibility(project.privacy), visibility, now) : false;
@@ -101,7 +108,11 @@ export async function findVideoToAutoPublish(now: Date = new Date()) {
       channel: { autoPublish: true, isActive: true, oauthRefreshTokenEnc: { not: null } },
       // A Flow-only channel never posts a render with a scene that isn't a finished Flow clip.
       NOT: { channel: { flowOnly: true }, scenes: { some: { locked: false, OR: [{ aiClipEngine: null }, { aiClipEngine: { not: "FLOW" } }, { videoClipUrl: null }, { aiClipStatus: { not: null } }] } } },
-      OR: [{ publishStartedAt: null }, { publishStartedAt: { lt: new Date(now.getTime() - AUTO_PUBLISH_RETRY_MS) } }],
+      AND: [
+        { OR: [{ publishStartedAt: null }, { publishStartedAt: { lt: new Date(now.getTime() - AUTO_PUBLISH_RETRY_MS) } }] },
+        // Autopilot videos only go out once Gemini's quality check passed them.
+        ...(qualityGateEnabled() ? [{ OR: [{ autopilot: false }, { qualityScore: { gte: qualityMinScore() } }] }] : []),
+      ],
     },
     orderBy: [{ scheduledFor: { sort: "asc", nulls: "last" } }, { renderFinishedAt: "asc" }],
     select: { id: true, channelId: true, title: true, topic: true },

@@ -58,6 +58,8 @@ export interface GeminiJsonRequest<T> {
   client?: GeminiClient;
   models?: string[];
   retryDelayMs?: number;
+  /** Only these API keys (e.g. the one a file was uploaded with). */
+  apiKeys?: string[];
 }
 
 function httpStatusOf(error: unknown): number | undefined {
@@ -79,7 +81,7 @@ export function geminiApiKeys(env: Record<string, string | undefined> = process.
 }
 
 export async function generateGeminiJson<T>(request: GeminiJsonRequest<T>): Promise<{ model: string; value: T }> {
-  const keys = request.client ? [null] : geminiApiKeys();
+  const keys = request.client ? [null] : (request.apiKeys ?? geminiApiKeys());
   if (!keys.length) requireEnv("GEMINI_API_KEY");
   const models = [...new Set(request.models ?? geminiModels())];
   const retryDelayMs = request.retryDelayMs ?? 1500;
@@ -121,4 +123,32 @@ export async function generateGeminiJson<T>(request: GeminiJsonRequest<T>): Prom
     if (!quotaOnly) break;
   }
   throw new PipelineError("PROVIDER", `${request.task} failed on every Gemini model:\n${failures.join("\n")}`);
+}
+
+/**
+ * Upload a large file (a rendered video) to the Gemini Files API with the first key, and wait
+ * until Gemini has processed it. Returns what generateGeminiJson needs to use it; call `remove`
+ * when done (files also expire on their own after 48 hours).
+ */
+export async function uploadGeminiFile(
+  bytes: Uint8Array,
+  mimeType: string,
+  options: { timeoutMs?: number } = {},
+): Promise<{ part: unknown; apiKey: string; remove: () => Promise<void> }> {
+  const apiKey = geminiApiKeys()[0] ?? requireEnv("GEMINI_API_KEY");
+  const ai = new GoogleGenAI({ apiKey });
+  let file = await ai.files.upload({ file: new Blob([new Uint8Array(bytes)], { type: mimeType }), config: { mimeType } });
+  const deadline = Date.now() + (options.timeoutMs ?? 180_000);
+  while (file.state === "PROCESSING" && Date.now() < deadline) {
+    await sleep(4000);
+    file = await ai.files.get({ name: file.name! });
+  }
+  if (file.state !== "ACTIVE" || !file.uri) throw new PipelineError("PROVIDER", `Gemini could not process the file (${file.state ?? "unknown state"}).`);
+  return {
+    part: { fileData: { fileUri: file.uri, mimeType } },
+    apiKey,
+    remove: async () => {
+      await ai.files.delete({ name: file.name! }).catch(() => {});
+    },
+  };
 }

@@ -96,6 +96,32 @@ export function firstFreeSlot(channel: ScheduleChannel, takenTimes: Date[], now:
   );
 }
 
+/** The calendar day of an instant in a time zone, e.g. "2026-12-17". */
+export function localDay(at: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
+}
+
+/**
+ * Like firstFreeSlot, but a day that already has `perDay` videos is skipped, so a schedule with
+ * several posting times a day still gets at most `perDay` videos (quality before quantity).
+ */
+export function firstFreeSlotPerDay(channel: ScheduleChannel, takenTimes: Date[], perDay: number, now: Date = new Date()): Date | null {
+  if (!channel.postingCron || !isValidCron(channel.postingCron)) return null;
+  if (perDay <= 0) return firstFreeSlot(channel, takenTimes, now);
+  const perDayCount = new Map<string, number>();
+  for (const t of takenTimes) {
+    const day = localDay(t, channel.postingTimezone);
+    perDayCount.set(day, (perDayCount.get(day) ?? 0) + 1);
+  }
+  return (
+    nextPostingTimes(channel.postingCron, channel.postingTimezone, 200, now).find(
+      (at) =>
+        !takenTimes.some((t) => Math.abs(t.getTime() - at.getTime()) < SAME_SLOT_MS) &&
+        (perDayCount.get(localDay(at, channel.postingTimezone)) ?? 0) < perDay,
+    ) ?? null
+  );
+}
+
 /** "Wed 30 Sep, 6:00 pm IST" in the channel's own time zone. */
 export function formatSlot(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat("en-GB", {

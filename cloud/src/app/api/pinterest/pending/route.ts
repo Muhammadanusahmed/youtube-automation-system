@@ -1,5 +1,6 @@
 import { rejectUnlessBearer } from "@/lib/runnerAuth";
 import { countClaimableClips } from "@/services/wan2gp";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * How many Pinterest searches are waiting, without claiming any. The scheduled GitHub Actions
@@ -10,6 +11,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request): Promise<Response> {
   const denied = rejectUnlessBearer(request, "PINTEREST_WORKER_SECRET");
   if (denied) return denied;
+  await ensureFootageSchema();
 
   try {
     return Response.json({ pending: await countClaimableClips("PINTEREST") });

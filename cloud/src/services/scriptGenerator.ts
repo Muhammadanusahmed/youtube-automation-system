@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { VideoFormat } from "@/generated/prisma/enums";
 import { PipelineError } from "@/lib/errors";
 import { generateGeminiJson, parseJsonText, sanitizeSchema, type GeminiClient } from "./gemini";
+import { EDIT_MOVES, SPEAKERS, VISUAL_MODES, type ScenePlan } from "./scenePlan";
 
 export type { GeminiClient } from "./gemini";
 
@@ -23,18 +24,76 @@ const beatShape = {
   stockQuery: z.string().min(1).describe("2-4 plain English words that would find matching stock B-roll footage."),
 };
 
-export const ScriptSchema = z.object({
-  title: z.string().min(1).describe("Curiosity-driven YouTube title, under 70 characters."),
-  description: z.string().min(1).describe("YouTube description: 2-3 short paragraphs, then 3-5 relevant hashtags."),
-  // No maxItems: extra tags are trimmed to YouTube's 500-character budget instead of failing the script.
-  tags: z.array(z.string().min(1)).describe("10-20 SEO tags, most specific first."),
-  hook: z.object(beatShape).describe("Opening beat that earns the viewer's attention within 3 seconds."),
-  sections: z
-    .array(z.object({ heading: z.string().min(1).describe("Short chapter title for this beat."), ...beatShape }))
+/** The shot plan of a beat. Required when Gemini writes a script; optional when an older script is read back. */
+const planShape = {
+  visualMode: z
+    .enum(VISUAL_MODES)
+    .describe(
+      "How this shot's video clip is made. \"find\": real footage of it surely exists in stock or public archive libraries " +
+        "(people, places, cities, vehicles, animals, nature, objects, everyday actions, well-known historical events). " +
+        "\"generate\": only when no real footage can exist (a specific imagined or reconstructed moment, an abstract idea); " +
+        "an AI video model then makes it. Prefer \"find\".",
+    ),
+  searchQueries: z
+    .array(z.string().min(1))
     .min(1)
-    .max(40),
-  cta: z.object(beatShape).describe("Closing beat with a natural call to action (subscribe, comment, watch next)."),
-});
+    .max(3)
+    .describe(
+      "1-3 English stock-footage searches for this shot, best first, 2-5 words each, naming what is VISIBLE on screen " +
+        "(\"police car night street\", \"crowd protest city\"), never abstract words. Each a different angle.",
+    ),
+  sound: z
+    .string()
+    .describe(
+      "The real sound the visible subject makes, for a quiet sound effect under the voice (\"police siren\", \"car engine passing\", " +
+        "\"ocean waves\", \"crowd chatter\"). It must belong to the main thing on screen. Empty string when nothing on screen makes a sound.",
+    ),
+  speaker: z
+    .enum(SPEAKERS)
+    .describe("\"main\" narrator for almost everything. \"second\" only for a quoted line or a second character's voice."),
+  edit: z
+    .enum(EDIT_MOVES)
+    .describe(
+      "The camera move that fits the moment: zoom_in (tension, reveal), zoom_out (scale, aftermath), slow_motion (emotion, impact), " +
+        "speed_up (time passing, action), shake (shock, danger), none (calm). Vary them across the video.",
+    ),
+  onScreenText: z
+    .string()
+    .describe("At most 5 words that pop up on screen (a date, a name, a number, a key phrase), or an empty string. Use it on a few beats only."),
+  emphasis: z.array(z.string()).max(3).describe("Up to 3 single words from this beat's narration that the captions highlight."),
+};
+
+const beatPlanShape = { ...beatShape, ...planShape };
+const lenientPlan = Object.fromEntries(Object.entries(planShape).map(([k, v]) => [k, v.optional()])) as {
+  [K in keyof typeof planShape]: z.ZodOptional<(typeof planShape)[K]>;
+};
+const lenientBeat = { ...beatShape, ...lenientPlan };
+
+function scriptSchema<B extends z.ZodRawShape>(beat: B, strict: boolean) {
+  const extras = {
+    musicMood: z.string().describe("2-4 English words for the background music's mood and genre (\"dark suspense ambient\", \"uplifting acoustic\")."),
+    thumbnailText: z.string().describe("2-4 punchy words for the thumbnail, different from the title."),
+    thumbnailScene: z.number().int().min(0).describe("Index of the beat (0 = hook) with the most striking picture, for the thumbnail."),
+  };
+  return z.object({
+    title: z.string().min(1).describe("Curiosity-driven YouTube title, under 70 characters."),
+    description: z.string().min(1).describe("YouTube description: 2-3 short paragraphs, then 3-5 relevant hashtags."),
+    // No maxItems: extra tags are trimmed to YouTube's 500-character budget instead of failing the script.
+    tags: z.array(z.string().min(1)).describe("10-20 SEO tags, most specific first."),
+    hook: z.object(beat).describe("Opening beat that earns the viewer's attention within 3 seconds: the most dramatic, fastest-moving shot of the video."),
+    sections: z
+      .array(z.object({ heading: z.string().min(1).describe("Short chapter title for this beat."), ...beat }))
+      .min(1)
+      .max(40),
+    cta: z.object(beat).describe("Closing beat with a natural call to action (subscribe, comment, watch next)."),
+    ...(strict ? extras : { musicMood: extras.musicMood.optional(), thumbnailText: extras.thumbnailText.optional(), thumbnailScene: extras.thumbnailScene.optional() }),
+  });
+}
+
+/** Reads any stored script, with or without shot plans. */
+export const ScriptSchema = scriptSchema(lenientBeat, false);
+/** What Gemini must write: every beat with its shot plan. */
+const GenerationSchema = scriptSchema(beatPlanShape, true);
 
 export type VideoScript = z.infer<typeof ScriptSchema>;
 
@@ -48,18 +107,19 @@ export interface PlannedScene {
   narration: string;
   imagePrompt: string;
   stockQuery: string;
+  plan: ScenePlan;
   estimatedSeconds: number;
   startSeconds: number;
   endSeconds: number;
 }
 
 /** Stored in VideoProject.script. */
-export interface StoredScript extends VideoScript {
+export type StoredScript = VideoScript & {
   version: 1;
   model: string;
   generatedAt: string;
   timestamps: Array<Pick<PlannedScene, "sceneIndex" | "kind" | "heading" | "startSeconds" | "endSeconds">>;
-}
+};
 
 export interface ScriptRequest {
   topic: string;
@@ -97,7 +157,7 @@ export function estimateSpeechSeconds(text: string): number {
 }
 
 export function planScenes(script: VideoScript): PlannedScene[] {
-  const beats: Array<{ kind: SceneKind; heading: string | null } & z.infer<z.ZodObject<typeof beatShape>>> = [
+  const beats: Array<{ kind: SceneKind; heading: string | null } & z.infer<z.ZodObject<typeof lenientBeat>>> = [
     { kind: "hook", heading: null, ...script.hook },
     ...script.sections.map((s) => ({ kind: "section" as const, ...s })),
     { kind: "cta", heading: null, ...script.cta },
@@ -115,6 +175,15 @@ export function planScenes(script: VideoScript): PlannedScene[] {
       narration: beat.narration.trim(),
       imagePrompt: beat.imagePrompt.trim(),
       stockQuery: beat.stockQuery.trim(),
+      plan: {
+        ...(beat.visualMode ? { visualMode: beat.visualMode } : {}),
+        ...(beat.searchQueries?.length ? { searchQueries: beat.searchQueries.map((q) => q.trim()).filter(Boolean).slice(0, 3) } : {}),
+        ...(beat.sound?.trim() ? { sound: beat.sound.trim() } : {}),
+        ...(beat.speaker ? { speaker: beat.speaker } : {}),
+        ...(beat.edit ? { edit: beat.edit } : {}),
+        ...(beat.onScreenText?.trim() ? { onScreenText: beat.onScreenText.trim().split(/\s+/).slice(0, 5).join(" ") } : {}),
+        ...(beat.emphasis?.length ? { emphasis: beat.emphasis.map((w) => w.trim()).filter(Boolean).slice(0, 3) } : {}),
+      },
       estimatedSeconds,
       startSeconds,
       endSeconds: Math.round(cursor * 10) / 10,
@@ -174,6 +243,8 @@ export function buildSystemInstruction(req: ScriptRequest): string {
     "Each beat is one continuous shot: its narration is spoken over a single visual.",
     "Only state facts you are confident are accurate. Avoid precise statistics, dates or quotes unless they are well established.",
     "stockQuery is always in English, even when the narration is not.",
+    "Every beat must be shown with real moving video, never a still picture. Write each beat so a matching video clip can be found " +
+      "(concrete, filmable subjects) and plan the shot: visualMode, searchQueries, sound, edit, onScreenText and emphasis.",
     req.channelPrompt?.trim() ? `Channel style guide from the operator:\n${req.channelPrompt.trim()}` : "",
     req.performanceNotes?.trim() ? `Lessons from this channel's YouTube performance (apply them):\n${req.performanceNotes.trim()}` : "",
     req.growth?.trim() ?? "",
@@ -194,7 +265,7 @@ export function buildUserPrompt(req: ScriptRequest): string {
     .join("\n");
 }
 
-export const GEMINI_RESPONSE_SCHEMA = sanitizeSchema(z.toJSONSchema(ScriptSchema));
+export const GEMINI_RESPONSE_SCHEMA = sanitizeSchema(z.toJSONSchema(GenerationSchema));
 
 // ─────────────────────────────────────────────────────────────
 // Parsing

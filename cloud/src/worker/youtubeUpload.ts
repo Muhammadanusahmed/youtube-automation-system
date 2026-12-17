@@ -107,3 +107,18 @@ export async function uploadVideoToYouTube(input: {
   }
   throw new YouTubeUploadError(`YouTube upload did not complete after ${maxAttempts} attempts`, null);
 }
+
+/**
+ * Set a custom thumbnail (thumbnails.set, 50 quota units). YouTube only allows custom thumbnails
+ * on verified channels; the caller treats a failure as a warning.
+ */
+export async function setYouTubeThumbnail(input: { videoId: string; filePath?: string; bytes?: Uint8Array; accessToken: string }): Promise<void> {
+  const file = input.bytes ? Buffer.from(input.bytes) : input.filePath ? await readFile(input.filePath) : null;
+  if (!file) throw new YouTubeUploadError("No thumbnail to upload", null);
+  const res = await fetch(`https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(input.videoId)}&uploadType=media`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${input.accessToken}`, "Content-Type": "image/jpeg", "Content-Length": String(file.length) },
+    body: new Uint8Array(file),
+  });
+  if (!res.ok) throw new YouTubeUploadError(`YouTube refused the thumbnail (${await describe(res)})`, res.status);
+}

@@ -130,6 +130,12 @@ model Channel {
   // The channel's recurring host: created once as a Google Flow character and attached to every Flow clip.
   mascotName       String?
   mascotLook       String?    @db.Text
+  // Audio: a second narrator for scenes the script gives to "second" (off by default), clip sound
+  // effects and a ducked music bed.
+  multiVoice       Boolean    @default(false)
+  secondVoice      String?
+  soundEffects     Boolean    @default(true)
+  backgroundMusic  Boolean    @default(true)
 
   // Channel-level YouTube numbers for the monetization tracker.
   subscriberCount  Int?
@@ -182,6 +188,13 @@ model VideoProject {
   renderFinishedAt DateTime?
   renderedVideoUrl String?
   thumbnailUrl     String?
+  // Quality gate: Gemini watches the render before it may be published (0-100), and why.
+  qualityScore     Int?
+  qualityNotes     String?   @db.Text
+  qualityRounds    Int       @default(0)
+  // Music bed under the narration (Coverr or Freesound) and its credit line.
+  musicUrl         String?
+  musicCredit      String?
   lastError        String?   @db.Text
 
   // Publishing.
@@ -250,6 +263,18 @@ model Scene {
 
   durationSeconds Float   @default(0) // measured from the generated audio
   locked          Boolean @default(false) // locked scenes are skipped by bulk regeneration
+
+  // The script's per-scene plan: find or generate the clip, search phrases, sound, edit, pop-up text.
+  plan         Json?
+  // Which library clip this is ("pexels:123"), so no clip repeats in a video or within 7 days.
+  clipKey      String?
+  clipHasAudio Boolean?
+  clipCredit   String?
+  clipStartSeconds Float?
+  // A sound effect matched to what the clip shows (Freesound), verified by Gemini.
+  sfxUrl       String?
+  sfxLabel     String?
+  sfxCredit    String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -336,6 +361,18 @@ model ClipJob {
 
 /// A creator whose videos a channel may clip, with the record of their permission. The studio only
 /// clips other people's videos when their channel is on this list and active.
+/** Every library clip a video used, so the same clip waits at least 7 days before it's used again. */
+model ClipUsage {
+  id        String   @id @default(cuid())
+  clipKey   String
+  projectId String
+  sceneId   String
+  usedAt    DateTime @default(now())
+
+  @@unique([sceneId, clipKey])
+  @@index([clipKey, usedAt])
+}
+
 model ClipCreator {
   id               String    @id @default(cuid())
   channelId        String // our channel that posts the clips

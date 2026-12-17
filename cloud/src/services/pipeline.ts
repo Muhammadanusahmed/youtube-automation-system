@@ -12,6 +12,12 @@ import { DEFAULT_VOICE, synthesizeSpeech } from "./ttsGenerator";
 import { voiceForLanguage } from "@/lib/voices";
 import { canvasFor, findStockVisual, generatePollinationsImage, stockConfigured } from "./visualFetcher";
 import { footagePending } from "./footageContract";
+import { aiClipAllowed } from "./aiClipBudget";
+import { bannedClips, recordClipUse } from "./clipHistory";
+import { flowWorkerStatus } from "./flowWorker";
+import { mergePlan, readPlan, sceneQueries } from "./scenePlan";
+import { rewriteNarration, rewriteSearchQueries } from "./sceneRewrite";
+import { findSceneClip, type StockClip } from "./stockLibrary";
 
 /**
  * Database-aware orchestration used by the studio's API routes (and later by the runner).
@@ -35,10 +41,23 @@ export function pinterestPending(scene: Partial<Pick<Scene, "aiClipEngine" | "ai
   return scene.aiClipEngine === "PINTEREST" && (scene.aiClipStatus === AiClipStatus.QUEUED || scene.aiClipStatus === AiClipStatus.RUNNING);
 }
 
+/** How long a scene waits for its generated (Google Flow) clip before it looks for real footage instead. */
+export const GENERATE_WAIT_MS = 4 * 60 * 60 * 1000;
+const GENERATE_RUNNING_WAIT_MS = 45 * 60 * 1000;
+
+/** A generated clip was asked for this scene and may still arrive. */
+export function generatingClip(scene: Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipUpdatedAt" | "videoClipUrl">>, now = Date.now()): boolean {
+  if (scene.aiClipEngine !== "FLOW" || scene.videoClipUrl) return false;
+  const since = now - (scene.aiClipUpdatedAt?.getTime() ?? 0);
+  if (scene.aiClipStatus === AiClipStatus.RUNNING) return since < GENERATE_RUNNING_WAIT_MS;
+  if (scene.aiClipStatus === AiClipStatus.QUEUED) return since < GENERATE_WAIT_MS;
+  return false;
+}
+
 /** What fillSceneAssets would do for the scene; a pending Pinterest search needs no visual work. */
 export function sceneNeedsFill(scene: SceneAssets & Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipUpdatedAt">>): boolean {
   if (!scene.voiceAudioUrl) return true;
-  return !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene);
+  return !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene) && !generatingClip(scene);
 }
 
 export function sceneHasAssets(scene: SceneAssets): boolean {
@@ -143,6 +162,7 @@ export async function generateProjectScript(projectId: string) {
         narrationText: s.narration,
         visualPrompt: s.imagePrompt,
         stockQuery: s.stockQuery,
+        plan: asJson(s.plan),
         visualSource: VisualSource.POLLINATIONS,
         durationSeconds: s.estimatedSeconds,
       })),
@@ -182,7 +202,10 @@ export async function regenerateSceneAudio(sceneId: string, options: { narration
   const scene = await loadScene(sceneId);
   const { project } = scene;
   const text = options.narrationText?.trim() || scene.narrationText;
-  const voice = voiceForLanguage(project.voice ?? project.channel.defaultVoice ?? DEFAULT_VOICE, project.channel.language);
+  const main = project.voice ?? project.channel.defaultVoice ?? DEFAULT_VOICE;
+  // Two voices (optional per channel): lines the script gives to a second speaker use the second voice.
+  const second = project.channel.multiVoice && project.channel.secondVoice?.trim() && readPlan(scene.plan).speaker === "second";
+  const voice = voiceForLanguage(second ? project.channel.secondVoice!.trim() : main, project.channel.language);
 
   const speech = await synthesizeSpeech(text, { voice });
   const path = `projects/${project.id}/scenes/${scene.id}/voice-${shortHash(text, speech.voice)}.${speech.contentType === "audio/wav" ? "wav" : "mp3"}`;
@@ -321,22 +344,10 @@ export async function regenerateSceneVisual(sceneId: string, request: VisualRequ
       aiClipUpdatedAt: new Date(),
     };
   } else if (request.videoOnly) {
-    // Real video only: try a few search phrases for a stock clip, and never make or use a picture.
-    const queries = stockQueries(scene, project.title?.trim() || project.topic, request.stockQuery);
-    let found: Awaited<ReturnType<typeof findStockVisual>> = null;
-    let used = queries[0];
-    for (const q of queries) {
-      found = await findStockVisual(q, {
-        orientation: canvas.orientation,
-        minDurationSeconds: scene.durationSeconds,
-        excludeUrls: [scene.videoClipUrl, scene.imageUrl].filter((u): u is string => Boolean(u)),
-        videoOnly: true,
-      });
-      used = q;
-      if (found) break;
-    }
-    if (!found || found.kind !== "video") throw new NoVideoError(`No video clip found for scene ${scene.sceneIndex + 1} (searched: ${queries.join("; ")}).`);
-    data = { stockQuery: used, visualSource: VisualSource.PEXELS, videoClipUrl: found.url, imageUrl: found.previewUrl };
+    // Real video only: a library clip or a generated clip, never a picture.
+    const filled = await fillRealVideo(scene, request);
+    if (!filled) return prisma.scene.findUniqueOrThrow({ where: { id: sceneId } });
+    data = filled;
   } else if (source === VisualSource.PEXELS) {
     data = await pexels();
   } else {
@@ -346,6 +357,124 @@ export async function regenerateSceneVisual(sceneId: string, request: VisualRequ
   const updated = await prisma.scene.update({ where: { id: sceneId }, data });
   await refreshAssetStatus(project.id);
   return updated;
+}
+
+type LoadedScene = Awaited<ReturnType<typeof loadScene>>;
+
+/** Ask Google Flow for the scene's clip when a Flow worker is there and the daily limit allows it. */
+async function canGenerate(projectId: string): Promise<boolean> {
+  if (optionalEnvFlag("GENERATED_CLIPS") === false) return false;
+  const status = await flowWorkerStatus().catch(() => null);
+  if (!status?.ready) return false;
+  return aiClipAllowed(projectId);
+}
+
+function optionalEnvFlag(name: string): boolean | null {
+  const v = process.env[name]?.trim().toLowerCase();
+  return v ? v !== "off" && v !== "false" : null;
+}
+
+function clipData(clip: StockClip, query: string, scene: LoadedScene): Prisma.SceneUpdateInput {
+  return {
+    stockQuery: query,
+    visualSource: VisualSource.PEXELS,
+    videoClipUrl: clip.url,
+    imageUrl: clip.previewUrl,
+    clipKey: clip.key,
+    clipCredit: clip.credit,
+    clipHasAudio: clip.hasAudio ?? null,
+    clipStartSeconds: clip.startSeconds ?? null,
+    // A new clip needs its own sound check.
+    sfxUrl: null,
+    sfxLabel: null,
+    sfxCredit: null,
+    plan: asJson(mergePlan(scene.plan, { soundChecked: false })),
+    // A generated clip that never came is withdrawn, so no credits go to it later.
+    ...(scene.aiClipEngine === "FLOW" ? { aiClipStatus: null, aiClipError: null, aiClipUpdatedAt: new Date() } : {}),
+  };
+}
+
+function generateData(scene: LoadedScene, plan: ReturnType<typeof readPlan>): Prisma.SceneUpdateInput {
+  const style = scene.project.channel.defaultVisualPrompt?.trim();
+  const prompt = (scene.visualPrompt?.trim() || scene.narrationText).slice(0, 400);
+  return {
+    aiClipEngine: "FLOW",
+    aiClipStatus: AiClipStatus.QUEUED,
+    aiClipPrompt: (style ? `${prompt}. Style: ${style}` : prompt).slice(0, 450),
+    aiClipError: null,
+    aiClipRequestId: null,
+    aiClipUpdatedAt: new Date(),
+    imageUrl: null,
+    plan: asJson({ ...plan, generated: true }),
+  };
+}
+
+/**
+ * Fill a scene with real video. In order:
+ *   1. the script planned a generated shot → Google Flow (when a worker and the daily limit allow),
+ *   2. library clips for the plan's searches (not used in this video, not used in the last 7 days),
+ *   3. Gemini's new searches,
+ *   4. a generated clip after all,
+ *   5. the narration reworded around something filmable, and its searches,
+ *   6. give up (NoVideoError): the autopilot then moves the slot to a new topic.
+ * Returns null when nothing changed yet (the scene waits for its generated clip).
+ */
+async function fillRealVideo(scene: LoadedScene, request: VisualRequest): Promise<Prisma.SceneUpdateInput | null> {
+  const { project } = scene;
+  const canvas = canvasFor(project.format);
+  const topic = project.title?.trim() || project.topic;
+  let plan = readPlan(scene.plan);
+  if (generatingClip(scene)) return null;
+  const flowGaveUp = scene.aiClipEngine === "FLOW" && !scene.videoClipUrl;
+
+  if (plan.visualMode === "generate" && !plan.generated && !request.stockQuery?.trim() && (await canGenerate(project.id))) {
+    return generateData(scene, plan);
+  }
+
+  const banned = await bannedClips({ projectId: project.id, sceneId: scene.id, plan: scene.plan });
+  const search = (queries: string[]) => findSceneClip(queries, { orientation: canvas.orientation, minDurationSeconds: scene.durationSeconds, banned });
+  const done = async (clip: StockClip, query: string) => {
+    await recordClipUse({ projectId: project.id, sceneId: scene.id, clipKey: clip.key });
+    return clipData(clip, query, scene);
+  };
+
+  const queries = sceneQueries(scene, topic, request.stockQuery);
+  const first = await search(queries);
+  if (first.clip) return done(first.clip, first.query!);
+  // Every library failed (outage, quota): try again later rather than rewriting the scene.
+  if (first.calls > 0 && first.errors.length >= first.calls) {
+    throw new PipelineError("PROVIDER", `The video libraries didn't answer: ${first.errors.slice(0, 3).join("; ")}`);
+  }
+  const tried = [...queries];
+  const rewrites = plan.rewrites ?? 0;
+
+  if (rewrites < 1) {
+    const fresh = await rewriteSearchQueries({ topic, narration: scene.narrationText, language: project.channel.language, tried });
+    plan = { ...plan, rewrites: 1, searchQueries: fresh.slice(0, 3) };
+    await prisma.scene.update({ where: { id: scene.id }, data: { plan: asJson(plan) } });
+    const second = await search(fresh);
+    if (second.clip) return { ...(await done(second.clip, second.query!)), plan: asJson({ ...plan, soundChecked: false }) };
+    tried.push(...fresh);
+  }
+
+  if (!plan.generated && !flowGaveUp && (await canGenerate(project.id))) return generateData(scene, plan);
+
+  if ((plan.rewrites ?? 0) < 2) {
+    const rewritten = await rewriteNarration({ topic, narration: scene.narrationText, language: project.channel.language, tried });
+    plan = { ...plan, rewrites: 2, searchQueries: rewritten.searchQueries.slice(0, 3) };
+    // New words need a new voiceover; the fill makes it on its next pass.
+    const narration: Prisma.SceneUpdateInput = {
+      narrationText: rewritten.narration,
+      voiceAudioUrl: null,
+      wordTimings: Prisma.DbNull,
+      durationSeconds: estimateSpeechSeconds(rewritten.narration),
+    };
+    const third = await search(rewritten.searchQueries);
+    if (third.clip) return { ...(await done(third.clip, third.query!)), ...narration, plan: asJson({ ...plan, soundChecked: false }) };
+    await prisma.scene.update({ where: { id: scene.id }, data: { ...narration, plan: asJson(plan) } });
+    tried.push(...rewritten.searchQueries);
+  }
+  throw new NoVideoError(`No video clip found for scene ${scene.sceneIndex + 1} (searched: ${tried.join("; ")}).`);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -391,7 +520,7 @@ export async function fillSceneAssets(
     }
   }
   // Flow-only channels: Google Flow makes every visual, so only the voice is generated here.
-  if (!voiceOnly && !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene)) {
+  if (!voiceOnly && !scene.imageUrl && !scene.videoClipUrl && !pinterestPending(scene) && !footagePending(scene) && !generatingClip(scene)) {
     try {
       await regenerateSceneVisual(sceneId, { source: options.visualSource, videoOnly: options.videoOnly });
       result.generated.push("visual");

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PipelineError } from "@/lib/errors";
 import { rejectUnlessBearer } from "@/lib/runnerAuth";
 import { ClipReportSchema, completeClip } from "@/services/wan2gp";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /** The Wan2GP worker reports a finished (already uploaded) or failed clip here. */
 export const dynamic = "force-dynamic";
@@ -9,6 +10,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessBearer(request, "WAN2GP_WORKER_SECRET");
   if (denied) return denied;
+  await ensureFootageSchema();
 
   let payload: unknown;
   try {

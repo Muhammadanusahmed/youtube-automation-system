@@ -84,10 +84,14 @@ async function main() {
   ffmpeg(["-f", "lavfi", "-i", "sine=frequency=660:duration=2.0", "-c:a", "libmp3lame", "-b:a", "96k", path.join(assets, "voice-1.mp3")]);
   await writeFile(path.join(assets, "image-0.png"), testPattern(width, height, [20, 40, 120], [200, 60, 140]));
   await writeFile(path.join(work, "clip-1.png"), testPattern(width, height, [10, 110, 80], [230, 180, 40]));
-  ffmpeg(["-loop", "1", "-framerate", "30", "-i", path.join(work, "clip-1.png"), "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", path.join(assets, "clip-1.mp4")]);
+  // The clip has its own sound, played quietly under the voice; scene 1 also gets a sound effect, and music runs under both.
+  ffmpeg(["-loop", "1", "-framerate", "30", "-i", path.join(work, "clip-1.png"), "-f", "lavfi", "-i", "sine=frequency=220:duration=1", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path.join(assets, "clip-1.mp4")]);
+  ffmpeg(["-f", "lavfi", "-i", "sine=frequency=880:duration=1.5", "-c:a", "libmp3lame", "-b:a", "96k", path.join(assets, "sfx-0.mp3")]);
+  ffmpeg(["-f", "lavfi", "-i", "sine=frequency=330:duration=3", "-c:a", "libmp3lame", "-b:a", "96k", path.join(assets, "music.mp3")]);
 
   const events: RenderEvent[] = [];
   const uploadPath = path.join(work, "uploaded.mp4");
+  const thumbPath = path.join(work, "thumbnail.jpg");
   let base = "";
 
   const server = createServer(async (req, res) => {
@@ -101,6 +105,11 @@ async function main() {
     }
     if (req.method === "PUT" && url.pathname === "/upload/video.mp4") {
       await writeFile(uploadPath, await readBody(req));
+      res.writeHead(200).end("{}");
+      return;
+    }
+    if (req.method === "PUT" && url.pathname === "/upload/thumbnail.jpg") {
+      await writeFile(thumbPath, await readBody(req));
       res.writeHead(200).end("{}");
       return;
     }
@@ -120,9 +129,21 @@ async function main() {
           brand: SMOKE_BRAND,
           maxBytes: 50 * 1024 * 1024,
           upload: { url: `${base}/upload/video.mp4`, method: "PUT", headers: { "Content-Type": "video/mp4" } },
+          musicUrl: `${base}/assets/music.mp3`,
+          thumbnail: { sceneIndex: 1, text: "Cloud test", upload: { url: `${base}/upload/thumbnail.jpg`, method: "PUT", headers: { "Content-Type": "image/jpeg" } } },
           scenes: [
-            { sceneIndex: 0, audioUrl: `${base}/assets/voice-0.mp3`, imageUrl: `${base}/assets/image-0.png`, videoClipUrl: null, durationSeconds: 2.2, words: words(0) },
-            { sceneIndex: 1, audioUrl: `${base}/assets/voice-1.mp3`, imageUrl: null, videoClipUrl: `${base}/assets/clip-1.mp4`, durationSeconds: 2.0, words: words(100) },
+            { sceneIndex: 0, audioUrl: `${base}/assets/voice-0.mp3`, imageUrl: `${base}/assets/image-0.png`, videoClipUrl: null, durationSeconds: 2.2, words: words(0), sfxUrl: `${base}/assets/sfx-0.mp3`, onScreenText: "1987", edit: "zoom_in" },
+            {
+              sceneIndex: 1,
+              audioUrl: `${base}/assets/voice-1.mp3`,
+              imageUrl: null,
+              videoClipUrl: `${base}/assets/clip-1.mp4`,
+              durationSeconds: 2.0,
+              words: words(100),
+              clipAudio: true,
+              edit: "slow_motion",
+              emphasis: ["cloud"],
+            },
           ],
         };
         return json({ job });
@@ -157,12 +178,14 @@ async function main() {
       [`dimensions are ${width}x${height}`, meta.width === width && meta.height === height],
       [`duration ~${expectedSeconds.toFixed(2)}s`, Math.abs((meta.durationInSeconds ?? 0) - expectedSeconds) < 0.15],
       ["h264 video with an audio track", meta.codec === "h264" && meta.audioCodec !== null],
+      ["thumbnail rendered and uploaded", existsSync(thumbPath) && (await stat(thumbPath)).size > 10_000 && events.some((e) => e.event === "rendered" && e.thumbnail === true)],
     ];
     for (const [label, ok] of checks) console.log(`${ok ? "PASS" : "FAIL"}  ${label}`);
     console.log(`Rendered ${(result.sizeBytes / 1024).toFixed(0)} KB in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 
     if (process.env.SMOKE_KEEP_OUTPUT) {
       await writeFile(process.env.SMOKE_KEEP_OUTPUT, await readFile(uploadPath));
+      if (existsSync(thumbPath)) await writeFile(`${process.env.SMOKE_KEEP_OUTPUT}.thumbnail.jpg`, await readFile(thumbPath));
       console.log(`Saved to ${process.env.SMOKE_KEEP_OUTPUT}`);
     }
     if (checks.some(([, ok]) => !ok)) process.exitCode = 1;

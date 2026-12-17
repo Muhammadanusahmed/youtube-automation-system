@@ -2,6 +2,7 @@ import { errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { rejectUnlessRunner } from "@/lib/runnerAuth";
 import { autopilotTick } from "@/services/autopilot";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * One autopilot step. Called in a loop by .github/workflows/autopilot.yml, authenticated with
@@ -13,6 +14,7 @@ export const maxDuration = 300;
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessRunner(request);
   if (denied) return denied;
+  await ensureFootageSchema();
   try {
     return Response.json(await autopilotTick());
   } catch (error) {

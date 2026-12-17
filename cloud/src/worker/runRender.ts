@@ -1,14 +1,14 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { bundle } from "@remotion/bundler";
-import { ensureBrowser, getVideoMetadata, renderMedia, selectComposition } from "@remotion/renderer";
-import { COMPOSITION_ID } from "../../remotion/timeline";
+import { ensureBrowser, getVideoMetadata, renderMedia, renderStill, selectComposition } from "@remotion/renderer";
+import { COMPOSITION_ID, sceneSlots, type LumenVideoProps } from "../../remotion/timeline";
 import type { RenderJob } from "@/services/renderContract";
 import { AUDIT_FORM_URL, fetchVideoVisibility, isLockedPrivate, type ReportedVisibility } from "@/services/youtubeVisibility";
 import { prepareRenderProps } from "./assets";
 import { planEncoding } from "./encoding";
 import { RenderWebhookClient } from "./webhookClient";
-import { uploadVideoToYouTube } from "./youtubeUpload";
+import { setYouTubeThumbnail, uploadVideoToYouTube } from "./youtubeUpload";
 
 /**
  * The cloud render job, run on a GitHub Actions runner by scripts/render-worker.ts.
@@ -73,7 +73,46 @@ function progressLogger(label: string) {
   };
 }
 
-async function uploadRender(upload: RenderJob["upload"], filePath: string): Promise<void> {
+/**
+ * The thumbnail: the middle frame of the scene the script picked, with its big text. Never fails
+ * the render; returns the JPEG's path, or null.
+ */
+async function renderThumbnail(
+  job: RenderJob,
+  inputProps: LumenVideoProps,
+  serveUrl: string,
+  outDir: string,
+  config: Pick<WorkerConfig, "browserExecutable" | "licenseKey">,
+): Promise<string | null> {
+  if (!job.thumbnail) return null;
+  try {
+    const index = Math.min(Math.max(0, job.thumbnail.sceneIndex), inputProps.scenes.length - 1);
+    const props: LumenVideoProps = { ...inputProps, thumbnailText: job.thumbnail.text };
+    const slot = sceneSlots(inputProps.scenes)[index];
+    const composition = await selectComposition({ serveUrl, id: COMPOSITION_ID, inputProps: props, browserExecutable: config.browserExecutable, logLevel: "warn" });
+    const output = path.join(outDir, "thumbnail.jpg");
+    await renderStill({
+      composition,
+      serveUrl,
+      inputProps: props,
+      output,
+      frame: Math.min(composition.durationInFrames - 1, slot.from + Math.floor(slot.durationInFrames / 2)),
+      imageFormat: "jpeg",
+      jpegQuality: 90,
+      browserExecutable: config.browserExecutable,
+      licenseKey: config.licenseKey,
+      logLevel: "warn",
+    });
+    await uploadRender(job.thumbnail.upload, output, "thumbnail");
+    log("Thumbnail rendered and stored");
+    return output;
+  } catch (error) {
+    log(`Thumbnail skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+async function uploadRender(upload: RenderJob["upload"], filePath: string, what = "render"): Promise<void> {
   const body = await readFile(filePath);
   let lastError = "";
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -91,7 +130,7 @@ async function uploadRender(upload: RenderJob["upload"], filePath: string): Prom
     }
     await new Promise((resolve) => setTimeout(resolve, 3000 * attempt));
   }
-  throw new Error(`Uploading the render to storage failed: ${lastError}`);
+  throw new Error(`Uploading the ${what} to storage failed: ${lastError}`);
 }
 
 /** What YouTube actually applied; a fresh read wins over the upload response. Never fails the publish. */
@@ -186,7 +225,8 @@ export async function runRender(config: WorkerConfig): Promise<RenderOutcome> {
     log(`Rendered ${mb(size)}; uploading`);
     await uploadRender(job.upload, output);
 
-    const rendered = await client.rendered({ sizeBytes: size, durationSeconds });
+    const thumbnail = await renderThumbnail(job, inputProps, serveUrl, config.outDir, config);
+    const rendered = await client.rendered({ sizeBytes: size, durationSeconds, ...(thumbnail ? { thumbnail: true } : {}) });
     log(`Stored at ${rendered.videoUrl}`);
     if (!rendered.publish) return { outcome: "rendered", videoUrl: rendered.videoUrl, sizeBytes: size };
 
@@ -197,6 +237,7 @@ export async function runRender(config: WorkerConfig): Promise<RenderOutcome> {
     const { metadata, accessToken } = rendered.publish;
     const upload = await uploadVideoToYouTube({ filePath: output, metadata, accessToken });
     const videoId = upload.videoId;
+    if (thumbnail) await setYouTubeThumbnail({ videoId, filePath: thumbnail, accessToken }).catch((e) => log(`Thumbnail not set on YouTube: ${String(e)}`));
     const visibility = await readBackVisibility(videoId, accessToken, upload.visibility);
     await client.published({ youtubeVideoId: videoId, ...(visibility ? { visibility } : {}) });
     log(`Published https://youtu.be/${videoId}`);

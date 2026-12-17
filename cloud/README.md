@@ -227,3 +227,35 @@ npm run dev                   # http://localhost:3000
 4. Add `APP_URL` and `RENDER_WEBHOOK_SECRET` as GitHub repository secrets (see *Cloud renderer*).
 
 [docs/GUIDE.md](docs/GUIDE.md) has every click, the values to collect, and troubleshooting tables.
+
+
+## Real footage and quality
+
+Autopilot videos are made from moving video only, never still pictures:
+
+1. **Shot plan.** The script gives every scene a plan: find real footage or generate it, 1-3
+   searches naming what is visible, the sound of the thing on screen, a camera move, pop-up text
+   and the words captions highlight.
+2. **Clips.** Pexels, Pixabay, Coverr, Wikimedia Commons, NASA and the Internet Archive are searched
+   together (no Pinterest: its videos are mostly copyrighted). The best few results are weighed
+   (relevance, frame, length, own sound) and one is picked, so a search doesn't always return the
+   same clip. A clip is never used twice in a video and waits 7 days before another video may use it.
+3. **No clip?** Gemini writes new searches, then a Google Flow clip is generated (daily limit
+   `AI_CLIPS_PER_DAY`, shared between the videos being made), then the scene's narration is reworded
+   around something filmable. Only then does the slot move to a new topic.
+4. **Sound.** The clip's own sound first; otherwise Gemini names what is on screen, a matching
+   effect is searched on Freesound and Gemini listens to it before it is used. A music bed for the
+   script's mood plays under everything and dips while the voice speaks. Two voices are optional
+   per channel (Channel page, Sound).
+5. **Editing.** Punch-in on every cut, the planned move (zoom in/out, slow motion, speed-up, shake),
+   one colour grade and vignette for every clip, highlighted caption words and pop-up text.
+6. **Quality gate.** Before render, Gemini checks each clip's frame against its narration; after
+   render it watches the whole video. Under `QUALITY_MIN_SCORE` the scenes it names get new clips and
+   the video renders again (twice at most); a video that still fails is not published automatically.
+7. **Schedule.** Videos are made `AUTOPILOT_BUFFER_DAYS` ahead, at most `DAILY_VIDEO_LIMIT` a day per
+   channel. Unpublished videos that still had pictures are sent back for real clips automatically.
+8. **Thumbnail and credits.** The renderer makes a thumbnail from the script's most striking scene;
+   descriptions end with the credits the clips', sounds' and music's licenses ask for.
+
+The database changes are in `prisma/migrations/20261217100000_real_footage_quality` and also apply
+themselves on the first request after a deploy.

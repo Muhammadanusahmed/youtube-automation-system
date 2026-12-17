@@ -4,10 +4,12 @@ import { AppNav } from "@/components/app-nav";
 import { PolicyFooter } from "@/components/policy-footer";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { requireOperator } from "@/lib/auth";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 import { logout } from "../login/actions";
 
 export default async function StudioLayout({ children }: { children: React.ReactNode }) {
   await requireOperator();
+  await ensureFootageSchema();
   return (
     <div className="relative min-h-screen">
       <div className="aurora" aria-hidden />

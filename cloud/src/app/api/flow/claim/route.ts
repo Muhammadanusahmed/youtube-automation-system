@@ -3,6 +3,7 @@ import { PipelineError } from "@/lib/errors";
 import { rejectUnlessBearer } from "@/lib/runnerAuth";
 import { FLOW_CLIP_CAP, dedicatedFlowChannels, nudgeAutopilotIfQuiet, recordFlowHeartbeat } from "@/services/flowWorker";
 import { claimNextClip } from "@/services/wan2gp";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * Polled by the Google Flow worker (cloud/flow/) on the operator's computer, authenticated with
@@ -18,6 +19,7 @@ const Body = z.object({ creditsLeft: z.number().int().min(0).max(10_000).optiona
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessBearer(request, "FLOW_WORKER_SECRET");
   if (denied) return denied;
+  await ensureFootageSchema();
 
   try {
     const { creditsLeft, channel } = Body.parse(await request.json().catch(() => ({})));

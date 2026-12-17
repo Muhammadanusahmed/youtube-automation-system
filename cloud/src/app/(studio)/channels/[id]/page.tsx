@@ -1,7 +1,8 @@
-import { BadgeDollarSign, Brain, Clapperboard, CheckCircle2, Inbox, Link2, Palette, Target, Unlink, Youtube } from "lucide-react";
+import { AudioLines, BadgeDollarSign, Brain, Clapperboard, CheckCircle2, Inbox, Link2, Palette, Target, Unlink, Youtube } from "lucide-react";
 import { BrandStudio } from "@/components/growth/brand-studio";
 import { FlowQueue } from "@/components/growth/flow-queue";
 import { FlowSettings } from "@/components/growth/flow-settings";
+import { SoundSettings } from "@/components/growth/sound-settings";
 import { GoalPicker } from "@/components/growth/goal-picker";
 import { MonetizationTracker } from "@/components/growth/monetization-tracker";
 import { RequestsInbox } from "@/components/growth/requests-inbox";
@@ -184,6 +185,23 @@ export default async function ChannelPage({
         </CardHeader>
         <CardContent>
           <RequestsInbox requests={requests.map((r) => ({ id: r.id, kind: r.kind, title: r.title, body: r.body, channelName: r.channel.name, ago: timeAgo(r.createdAt, now) }))} />
+        </CardContent>
+      </Card>
+
+      <Card className="mb-6">
+        <CardHeader>
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <AudioLines className="size-4 text-brand-1" /> Sound
+            </CardTitle>
+            <CardDescription className="mt-1.5">Voices, sound effects and music for this channel&apos;s autopilot videos.</CardDescription>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <SoundSettings
+            channelId={channel.id}
+            initial={{ multiVoice: channel.multiVoice, secondVoice: channel.secondVoice, soundEffects: channel.soundEffects, backgroundMusic: channel.backgroundMusic }}
+          />
         </CardContent>
       </Card>
 

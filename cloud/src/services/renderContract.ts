@@ -24,6 +24,8 @@ export const RenderEventSchema = z.discriminatedUnion("event", [
     ...base,
     sizeBytes: z.number().int().positive(),
     durationSeconds: z.number().positive(),
+    /** The worker also rendered and uploaded the thumbnail. */
+    thumbnail: z.boolean().optional(),
   }),
   z.object({
     event: z.literal("published"),
@@ -51,6 +53,13 @@ export interface RenderJobScene {
   videoClipUrl: string | null;
   durationSeconds: number;
   words: Array<{ word: string; startMs: number; endMs: number }>;
+  /** Play the clip's own sound under the voice. */
+  clipAudio?: boolean;
+  clipStartSeconds?: number | null;
+  sfxUrl?: string | null;
+  edit?: "none" | "zoom_in" | "zoom_out" | "slow_motion" | "speed_up" | "shake" | null;
+  onScreenText?: string | null;
+  emphasis?: string[];
 }
 
 export interface RenderJob {
@@ -61,6 +70,10 @@ export interface RenderJob {
   /** The channel's branded frame, intro and outro; absent for channels without one. */
   brand?: { name: string; color: string; avatarUrl: string | null; cta: string } | null;
   upload: { url: string; method: "PUT"; headers: Record<string, string> };
+  /** Background music, ducked under the voice. */
+  musicUrl?: string | null;
+  /** Render a thumbnail from this scene's middle frame with this text, and upload it here (JPEG). */
+  thumbnail?: { sceneIndex: number; text: string; upload: { url: string; method: "PUT"; headers: Record<string, string> } } | null;
   /** Storage object limit; the worker sizes the bitrate to fit under it. */
   maxBytes: number;
 }

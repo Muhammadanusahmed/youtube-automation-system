@@ -51,3 +51,27 @@ describe("channel branding", () => {
     expect(totalFrames(scenes, { name: "K", color: "#fff", avatarSrc: null, cta: "x" }) - totalFrames(scenes)).toBe(INTRO_FRAMES + OUTRO_FRAMES);
   });
 });
+
+describe("sound mix and edits", () => {
+  it("ducks the music while the voice speaks and brings it up in pauses, with ramps", async () => {
+    const { duckingCurve, MIX } = await import("./timeline");
+    const scenes = [{ durationSeconds: 4, words: [{ word: "hi", startMs: 1000, endMs: 2000 }] }];
+    const curve = duckingCurve(scenes, 0, 120);
+    expect(curve).toHaveLength(120);
+    expect(curve[0]).toBeCloseTo(MIX.musicAlone);
+    expect(curve[45]).toBeCloseTo(MIX.musicUnderVoice);
+    expect(curve[110]).toBeCloseTo(MIX.musicAlone);
+    // No jumps: neighbouring frames differ by a small step only.
+    for (let f = 1; f < curve.length; f++) expect(Math.abs(curve[f] - curve[f - 1])).toBeLessThan(0.02);
+  });
+
+  it("highlights emphasized words whatever their case or punctuation", async () => {
+    const { isEmphasized, playbackRateFor } = await import("./timeline");
+    expect(isEmphasized("Police,", ["police"])).toBe(true);
+    expect(isEmphasized("car", ["police"])).toBe(false);
+    expect(isEmphasized("x", undefined)).toBe(false);
+    expect(playbackRateFor("slow_motion")).toBeLessThan(1);
+    expect(playbackRateFor("speed_up")).toBeGreaterThan(1);
+    expect(playbackRateFor(null)).toBe(1);
+  });
+});

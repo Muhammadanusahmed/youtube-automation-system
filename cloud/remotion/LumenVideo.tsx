@@ -7,11 +7,28 @@ import {
   OffthreadVideo,
   Sequence,
   interpolate,
+  spring,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
-import { FPS, INTRO_FRAMES, OUTRO_FRAMES, paginateCaptions, sceneSlots, type LumenVideoProps, type VideoBrand, type VideoFormat, type VideoScene } from "./timeline";
+import { useMemo } from "react";
+import {
+  FPS,
+  INTRO_FRAMES,
+  MIX,
+  OUTRO_FRAMES,
+  duckingCurve,
+  isEmphasized,
+  paginateCaptions,
+  playbackRateFor,
+  sceneSlots,
+  totalFrames,
+  type LumenVideoProps,
+  type VideoBrand,
+  type VideoFormat,
+  type VideoScene,
+} from "./timeline";
 
 /** Font family registered by Root.tsx for renders (and by the studio for previews). */
 export const CAPTION_FONT_FAMILY = "LumenCaption";
@@ -29,17 +46,100 @@ function KenBurns({ src, index }: { src: string; index: number }) {
   const drift = (index % 2 === 0 ? 1 : -1) * progress * 2.5;
   return (
     <AbsoluteFill style={{ overflow: "hidden" }}>
-      <Img src={resolveSrc(src)} style={{ ...fill, transform: `scale(${scale}) translateX(${drift}%)` }} />
+      <Img src={resolveSrc(src)} style={{ ...fill, filter: GRADE, transform: `scale(${scale}) translateX(${drift}%)` }} />
     </AbsoluteFill>
   );
 }
 
-function BRoll({ scene }: { scene: VideoScene & { videoSrc: string } }) {
+/** One look for every clip, so footage from different libraries feels like one video. */
+const GRADE = "contrast(1.08) saturate(1.12) brightness(0.98)";
+
+/**
+ * The scene's camera move: a quick punch-in on every cut, then the planned move (slow zoom in or
+ * out, a little shake). Slow motion and speed-up change the clip's playback rate instead.
+ */
+function useMove(edit: VideoScene["edit"], index: number) {
+  const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
-  const clip = <OffthreadVideo src={resolveSrc(scene.videoSrc)} muted style={fill} />;
-  const clipFrames = scene.videoDurationSeconds ? Math.floor(scene.videoDurationSeconds * FPS) : null;
+  const p = interpolate(frame, [0, durationInFrames], [0, 1], { extrapolateRight: "clamp" });
+  const punch = interpolate(frame, [0, 7], [1.08, 1], { extrapolateRight: "clamp" });
+  let scale = 1.02;
+  let x = 0;
+  let y = 0;
+  if (edit === "zoom_in") scale = 1.02 + p * 0.14;
+  else if (edit === "zoom_out") scale = 1.16 - p * 0.14;
+  else if (edit === "shake") {
+    scale = 1.08;
+    const fade = interpolate(frame, [0, 20], [1, 0.35], { extrapolateRight: "clamp" });
+    x = Math.sin(frame * 1.7 + index) * 0.6 * fade;
+    y = Math.cos(frame * 2.3 + index) * 0.5 * fade;
+  } else {
+    // A gentle drift keeps even calm shots alive; alternating sides so cuts don't repeat.
+    scale = 1.03 + p * 0.04;
+    x = (index % 2 === 0 ? 1 : -1) * p * 1.2;
+  }
+  return `scale(${(scale * punch).toFixed(4)}) translate(${x.toFixed(3)}%, ${y.toFixed(3)}%)`;
+}
+
+function BRoll({ scene, index }: { scene: VideoScene & { videoSrc: string }; index: number }) {
+  const { durationInFrames } = useVideoConfig();
+  const rate = playbackRateFor(scene.edit);
+  const transform = useMove(scene.edit, index);
+  const trimBefore = scene.videoStartSeconds ? Math.round(scene.videoStartSeconds * FPS) : undefined;
+  const clip = (
+    <OffthreadVideo
+      src={resolveSrc(scene.videoSrc)}
+      muted={!scene.clipAudio}
+      volume={MIX.clipAudio}
+      playbackRate={rate}
+      trimBefore={trimBefore}
+      style={{ ...fill, filter: GRADE }}
+    />
+  );
+  const playable = scene.videoDurationSeconds ? scene.videoDurationSeconds - (scene.videoStartSeconds ?? 0) : null;
+  const clipFrames = playable && playable > 0 ? Math.floor((playable * FPS) / rate) : null;
   // Loop clips shorter than the narration instead of freezing on their last frame.
-  return clipFrames && clipFrames < durationInFrames ? <Loop durationInFrames={clipFrames}>{clip}</Loop> : clip;
+  return (
+    <AbsoluteFill style={{ overflow: "hidden" }}>
+      <AbsoluteFill style={{ transform }}>{clipFrames && clipFrames < durationInFrames ? <Loop durationInFrames={clipFrames}>{clip}</Loop> : clip}</AbsoluteFill>
+      <Vignette />
+    </AbsoluteFill>
+  );
+}
+
+function Vignette() {
+  return <AbsoluteFill style={{ background: "radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,0.45) 100%)", pointerEvents: "none" }} />;
+}
+
+/** A few words that pop up near the top for the first seconds of the scene (a date, a name, a number). */
+function PopUpText({ text, format }: { text: string; format: VideoFormat }) {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const pop = spring({ frame, fps, config: { damping: 12, stiffness: 180 } });
+  const out = interpolate(frame, [Math.round(2.6 * fps), Math.round(3 * fps)], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const short = format === "SHORT";
+  return (
+    <AbsoluteFill style={{ justifyContent: "flex-start", alignItems: "center", paddingTop: short ? "22%" : "8%", opacity: out }}>
+      <div
+        style={{
+          transform: `scale(${0.6 + pop * 0.4}) rotate(${(1 - pop) * -4}deg)`,
+          background: "#FFD60A",
+          color: "#111",
+          fontFamily: `${CAPTION_FONT_FAMILY}, sans-serif`,
+          fontWeight: 800,
+          fontSize: short ? 78 : 60,
+          textTransform: "uppercase",
+          padding: short ? "14px 34px" : "10px 28px",
+          borderRadius: 14,
+          boxShadow: "0 10px 30px rgba(0,0,0,0.45)",
+          maxWidth: "86%",
+          textAlign: "center",
+        }}
+      >
+        {text}
+      </div>
+    </AbsoluteFill>
+  );
 }
 
 const CAPTION_STYLE: Record<VideoFormat, { maxWords: number; box: CSSProperties; text: CSSProperties }> = {
@@ -79,29 +179,74 @@ function Captions({ scene, format }: { scene: VideoScene; format: VideoFormat })
   return (
     <AbsoluteFill style={style.box}>
       <div style={{ ...style.text, fontFamily: `${CAPTION_FONT_FAMILY}, "Noto Sans Tamil", "Noto Sans Devanagari", sans-serif`, fontWeight: 800, color: "white" }}>
-        {page.words.map((word, i) => (
-          <span key={`${word.startMs}-${i}`} style={{ color: nowMs >= word.startMs && nowMs < word.endMs ? "#FFD60A" : "white" }}>
-            {word.word}
-            {i < page.words.length - 1 ? " " : ""}
-          </span>
-        ))}
+        {page.words.map((word, i) => {
+          const active = nowMs >= word.startMs && nowMs < word.endMs;
+          const strong = isEmphasized(word.word, scene.emphasis);
+          return (
+            <span
+              key={`${word.startMs}-${i}`}
+              style={{
+                color: strong ? "#FF4D4D" : active ? "#FFD60A" : "white",
+                display: "inline-block",
+                transform: active ? "scale(1.12)" : "scale(1)",
+                fontSize: strong ? "1.12em" : undefined,
+              }}
+            >
+              {word.word}
+              {i < page.words.length - 1 ? "\u00A0" : ""}
+            </span>
+          );
+        })}
       </div>
     </AbsoluteFill>
   );
 }
 
-function SceneView({ scene, index, format, captions }: { scene: VideoScene; index: number; format: VideoFormat; captions: boolean }) {
+function SceneView({ scene, index, format, captions, still }: { scene: VideoScene; index: number; format: VideoFormat; captions: boolean; still?: boolean }) {
   return (
     <AbsoluteFill style={{ backgroundColor: "black" }}>
       {scene.videoSrc ? (
-        <BRoll scene={{ ...scene, videoSrc: scene.videoSrc }} />
+        <BRoll scene={{ ...scene, videoSrc: scene.videoSrc }} index={index} />
       ) : scene.imageSrc ? (
         <KenBurns src={scene.imageSrc} index={index} />
       ) : null}
-      {scene.audioSrc ? <Audio src={resolveSrc(scene.audioSrc)} /> : null}
-      {captions && scene.words.length > 0 ? <Captions scene={scene} format={format} /> : null}
+      {!still && scene.audioSrc ? <Audio src={resolveSrc(scene.audioSrc)} /> : null}
+      {!still && scene.sfxSrc ? <Audio src={resolveSrc(scene.sfxSrc)} volume={(f) => MIX.sfx * interpolate(f, [0, 6], [0, 1], { extrapolateRight: "clamp" })} /> : null}
+      {!still && scene.onScreenText ? <PopUpText text={scene.onScreenText} format={format} /> : null}
+      {!still && captions && scene.words.length > 0 ? <Captions scene={scene} format={format} /> : null}
     </AbsoluteFill>
   );
+}
+
+/** Big words over the thumbnail frame. */
+function ThumbnailText({ text, format }: { text: string; format: VideoFormat }) {
+  const short = format === "SHORT";
+  return (
+    <AbsoluteFill style={{ justifyContent: short ? "center" : "flex-end", alignItems: short ? "center" : "flex-start", padding: short ? 70 : 80, background: "linear-gradient(180deg, rgba(0,0,0,0) 40%, rgba(0,0,0,0.55) 100%)" }}>
+      <div
+        style={{
+          fontFamily: `${CAPTION_FONT_FAMILY}, "Noto Sans Tamil", "Noto Sans Devanagari", sans-serif`,
+          fontWeight: 800,
+          fontSize: short ? 150 : 140,
+          lineHeight: 1.02,
+          color: "#FFD60A",
+          textTransform: "uppercase",
+          WebkitTextStroke: short ? "16px black" : "14px black",
+          paintOrder: "stroke fill",
+          textAlign: short ? "center" : "left",
+          maxWidth: short ? "100%" : "75%",
+        }}
+      >
+        {text}
+      </div>
+    </AbsoluteFill>
+  );
+}
+
+/** Music bed for the whole video, ducked under the voice. */
+function Music({ src, scenes, offset, total }: { src: string; scenes: VideoScene[]; offset: number; total: number }) {
+  const curve = useMemo(() => duckingCurve(scenes, offset, total), [scenes, offset, total]);
+  return <Audio src={resolveSrc(src)} loop volume={(f) => curve[Math.min(curve.length - 1, Math.max(0, f))] ?? MIX.musicUnderVoice} />;
 }
 
 const brandFont = `${CAPTION_FONT_FAMILY}, "Noto Sans Tamil", "Noto Sans Devanagari", sans-serif`;
@@ -166,28 +311,33 @@ function BrandOutro({ brand, format }: { brand: VideoBrand; format: VideoFormat 
   );
 }
 
-export function LumenVideo({ format, scenes, captions, brand }: LumenVideoProps) {
+export function LumenVideo({ format, scenes, captions, brand, musicSrc, thumbnailText }: LumenVideoProps) {
   const slots = sceneSlots(scenes);
-  const offset = brand ? INTRO_FRAMES : 0;
+  const still = Boolean(thumbnailText);
+  const showBrand = brand && !still ? brand : null;
+  const offset = showBrand ? INTRO_FRAMES : 0;
   const bodyEnd = offset + (slots.at(-1) ? slots.at(-1)!.from + slots.at(-1)!.durationInFrames : 0);
+  const total = totalFrames(scenes, showBrand);
   return (
     <AbsoluteFill style={{ backgroundColor: "black" }}>
-      {brand ? (
+      {showBrand ? (
         <Sequence from={0} durationInFrames={INTRO_FRAMES}>
-          <BrandIntro brand={brand} format={format} />
+          <BrandIntro brand={showBrand} format={format} />
         </Sequence>
       ) : null}
       {scenes.map((scene, index) => (
         <Sequence key={index} from={offset + slots[index].from} durationInFrames={slots[index].durationInFrames} premountFor={FPS}>
-          <SceneView scene={scene} index={index} format={format} captions={captions} />
-          {brand ? <BrandFrame brand={brand} format={format} /> : null}
+          <SceneView scene={scene} index={index} format={format} captions={captions} still={still} />
+          {showBrand ? <BrandFrame brand={showBrand} format={format} /> : null}
+          {still ? <ThumbnailText text={thumbnailText!} format={format} /> : null}
         </Sequence>
       ))}
-      {brand ? (
+      {showBrand ? (
         <Sequence from={bodyEnd} durationInFrames={OUTRO_FRAMES}>
-          <BrandOutro brand={brand} format={format} />
+          <BrandOutro brand={showBrand} format={format} />
         </Sequence>
       ) : null}
+      {musicSrc && !still ? <Music src={musicSrc} scenes={scenes} offset={offset} total={total} /> : null}
     </AbsoluteFill>
   );
 }

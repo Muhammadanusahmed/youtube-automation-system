@@ -10,6 +10,7 @@ import { applyBanner, generateBrandAsset, markBrandAssetUsed } from "@/services/
 import { resolveRequest, runMastermind } from "@/services/mastermind";
 import { designMascot, saveFlowSettings } from "@/services/mascot";
 import { refreshMonetizationStats } from "@/services/monetization";
+import { saveSoundSettings } from "@/services/sound";
 
 const Id = z.string().min(1);
 
@@ -113,6 +114,19 @@ export async function saveFlowSettingsAction(channelId: string, input: { mascotN
   await requireOperator();
   const result = await toActionResult(async () => {
     await saveFlowSettings(Id.parse(channelId), input);
+    return null;
+  });
+  refresh(channelId);
+  return result;
+}
+
+export async function saveSoundSettingsAction(
+  channelId: string,
+  input: { multiVoice: boolean; secondVoice: string | null; soundEffects: boolean; backgroundMusic: boolean },
+): Promise<ActionResult> {
+  await requireOperator();
+  const result = await toActionResult(async () => {
+    await saveSoundSettings(Id.parse(channelId), input);
     return null;
   });
   refresh(channelId);

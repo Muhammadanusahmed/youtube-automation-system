@@ -4,7 +4,7 @@ const db = vi.hoisted(() => ({
   channel: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
   videoProject: { findMany: vi.fn(), updateMany: vi.fn(), update: vi.fn(), create: vi.fn() },
   autopilotEvent: { create: vi.fn(), deleteMany: vi.fn(), count: vi.fn(async () => 0) },
-  scene: { update: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn(async () => []), findUnique: vi.fn(async () => ({ sceneIndex: 1, visualPrompt: "a lion", narrationText: "roar", project: { channel: { mascotName: null, mascotLook: null } } })) },
+  scene: { update: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn(async () => []), findUnique: vi.fn(async () => ({ sceneIndex: 1, visualPrompt: "a lion", narrationText: "roar", project: { channel: { mascotName: null, mascotLook: null } } })) },
 }));
 const pipeline = vi.hoisted(() => ({ dispatchCloudRender: vi.fn(), fillSceneAssets: vi.fn(), generateProjectScript: vi.fn() }));
 const planner = vi.hoisted(() => ({ proposeTopic: vi.fn() }));
@@ -35,6 +35,10 @@ vi.mock("./flowPlan", async (importActual) => ({ ...(await importActual<typeof i
 const footage = vi.hoisted(() => ({ footageEnabled: vi.fn(() => false), planFootage: vi.fn(), nudgeFootageWorker: vi.fn(async () => false) }));
 vi.mock("./footage", async (importActual) => ({ ...(await importActual<typeof import("./footage")>()), ...footage }));
 vi.mock("./mastermind", () => ({ findChannelForMastermind: vi.fn(async () => null), runMastermind: vi.fn() }));
+const quality = vi.hoisted(() => ({ findVideoToReview: vi.fn(), precheckProject: vi.fn(), qualityGateEnabled: vi.fn(() => false), reviewRenderedProject: vi.fn() }));
+vi.mock("./qualityGate", async (importActual) => ({ ...(await importActual<typeof import("./qualityGate")>()), ...quality }));
+const sound = vi.hoisted(() => ({ soundForScene: vi.fn(), musicForProject: vi.fn() }));
+vi.mock("./sound", () => sound);
 
 import { MAX_AUTOPILOT_FAILURES, PINTEREST_WAIT_MS, PROVIDER_RETRY_MS, autopilotTick, createVideoNow, createVideosAhead } from "./autopilot";
 
@@ -78,8 +82,10 @@ function projectsQuery({
   recent = [],
   gaveUp = [],
   verify = [],
-}: { stale?: object[]; work?: object[]; scheduled?: object[]; recent?: object[]; gaveUp?: object[]; verify?: object[] }) {
+  pictures = [],
+}: { stale?: object[]; work?: object[]; scheduled?: object[]; recent?: object[]; gaveUp?: object[]; verify?: object[]; pictures?: object[] }) {
   db.videoProject.findMany.mockImplementation(async (args: { where?: Record<string, unknown>; take?: number }) => {
+    if (args.where?.youtubeVideoId === null && args.where?.scenes) return pictures; // the picture sweep
     if (args.where?.autopilotFailures && (args.where.autopilotFailures as { gte?: number }).gte) return gaveUp;
     if (args.where?.updatedAt) return stale;
     if (args.where?.youtubeLocked === false) return verify;
@@ -92,6 +98,7 @@ function projectsQuery({
 }
 
 beforeEach(() => {
+  vi.unstubAllEnvs();
   for (const group of [...Object.values(db), pipeline, planner, youtube, publish, analytics, labs]) for (const fn of Object.values(group)) fn.mockReset();
   db.channel.findMany.mockResolvedValue([CHANNEL]);
   db.videoProject.create.mockImplementation(async ({ data }) => ({ id: "new1", ...data }));
@@ -104,6 +111,12 @@ beforeEach(() => {
   flowPlan.planFlowHook.mockReset();
   footage.footageEnabled.mockReset().mockReturnValue(false);
   footage.planFootage.mockReset();
+  quality.findVideoToReview.mockReset().mockResolvedValue(null);
+  quality.qualityGateEnabled.mockReset().mockReturnValue(false);
+  quality.precheckProject.mockReset();
+  quality.reviewRenderedProject.mockReset();
+  sound.soundForScene.mockReset();
+  sound.musicForProject.mockReset();
 });
 
 describe("auto-publish catch-up", () => {
@@ -148,6 +161,7 @@ describe("autopilotTick", () => {
   });
 
   it("waits for an operator on review channels", async () => {
+    vi.stubEnv("AUTOPILOT_BUFFER_DAYS", "0");
     db.channel.findMany.mockResolvedValue([{ ...CHANNEL, autopilotReview: true }]);
     projectsQuery({ work: [project({ status: "ASSETS_READY" })], scheduled: [{ channelId: "c1", scheduledFor: new Date("2026-09-29T18:00:00Z") }, { channelId: "c1", scheduledFor: new Date("2026-09-30T18:00:00Z") }] });
     const result = await autopilotTick(NOW);
@@ -365,10 +379,43 @@ describe("autopilotTick", () => {
   });
 
   it("stays idle until a slot enters the lead window", async () => {
+    vi.stubEnv("AUTOPILOT_BUFFER_DAYS", "0");
     db.channel.findMany.mockResolvedValue([{ ...CHANNEL, autopilotLeadHours: 6 }]); // next slot is 18h away
     const result = await autopilotTick(NOW);
     expect(result).toMatchObject({ action: "idle", more: false });
     expect(db.videoProject.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps videos made 3 days ahead, whatever the channel's lead time", async () => {
+    db.channel.findMany.mockResolvedValue([{ ...CHANNEL, autopilotLeadHours: 6, topicBacklog: "A\nB" }]);
+    projectsQuery({ scheduled: [{ channelId: "c1", scheduledFor: new Date("2026-09-29T18:00:00Z") }, { channelId: "c1", scheduledFor: new Date("2026-09-30T18:00:00Z") }] });
+    const result = await autopilotTick(NOW);
+    expect(result.action).toBe("planned");
+    expect(db.videoProject.create.mock.calls[0][0].data.scheduledFor).toEqual(new Date("2026-10-01T18:00:00Z"));
+  });
+
+  it("plans at most one video a day even when the schedule has more posting times", async () => {
+    db.channel.findMany.mockResolvedValue([{ ...CHANNEL, postingCron: "0 9,18 * * *", topicBacklog: "A\nB" }]);
+    projectsQuery({ scheduled: [{ channelId: "c1", scheduledFor: new Date("2026-09-29T09:00:00Z") }] });
+    const result = await autopilotTick(NOW);
+    expect(result.action).toBe("planned");
+    expect(db.videoProject.create.mock.calls[0][0].data.scheduledFor).toEqual(new Date("2026-09-30T09:00:00Z"));
+  });
+
+  it("sends unpublished videos that still have pictures back for real clips", async () => {
+    projectsQuery({ pictures: [{ id: "p7", title: "Old one", topic: "t", scenes: [{ id: "s1" }, { id: "s2" }] }] });
+    const result = await autopilotTick(NOW);
+    expect(result.action).toBe("repaired");
+    expect(db.scene.updateMany).toHaveBeenCalledWith({ where: { id: { in: ["s1", "s2"] } }, data: { imageUrl: null, visualSource: "PEXELS" } });
+    expect(db.videoProject.update.mock.calls[0][0]).toMatchObject({ where: { id: "p7" }, data: { status: "SCRIPTED", renderedVideoUrl: null, autopilotFailures: 0 } });
+  });
+
+  it("checks a finished render's quality before anything else", async () => {
+    quality.findVideoToReview.mockResolvedValue({ id: "p3", channelId: "c1", title: "Clip", topic: "t" });
+    quality.reviewRenderedProject.mockResolvedValue({ passed: false, score: 52, redo: [1, 3], gaveUp: false, summary: "52/100" });
+    const result = await autopilotTick(NOW);
+    expect(result).toMatchObject({ action: "reviewed", projectId: "p3" });
+    expect(result.message).toMatch(/scenes 2, 4 get new clips/);
   });
 });
 

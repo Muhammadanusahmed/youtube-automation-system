@@ -20,7 +20,10 @@ import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
 import { footageEnabled, needsFootagePlan, nudgeFootageWorker, planFootage } from "./footage";
 import { footagePending } from "./footageContract";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
-import { firstFreeSlot, formatSlot, isValidCron } from "./schedule";
+import { firstFreeSlotPerDay, formatSlot, isValidCron } from "./schedule";
+import { findVideoToReview, precheckProject, qualityGateEnabled, reviewRenderedProject, scenesToPrecheck } from "./qualityGate";
+import { musicForProject, soundForScene } from "./sound";
+import { readPlan } from "./scenePlan";
 import { proposeTopic } from "./topicPlanner";
 import { checkYouTubeVisibility } from "./youtube";
 import { SCHEDULE_GRACE_MS } from "./youtubeVisibility";
@@ -95,21 +98,37 @@ type AutopilotChannel = Pick<
   | "mastermindNotes"
   | "flowHookClips"
   | "flowOnly"
->;
+> &
+  Partial<Pick<Channel, "backgroundMusic">>;
 
 type WorkProject = Pick<VideoProject, "id" | "channelId" | "status" | "topic" | "title" | "autopilotFailures" | "scheduledFor"> & {
   autopilotRetryAt?: Date | null;
   labsAppliedAt?: Date | null;
+  musicUrl?: string | null;
   scenes: (Pick<Scene, "id" | "sceneIndex" | "locked" | "voiceAudioUrl" | "imageUrl" | "videoClipUrl" | "durationSeconds"> &
-    Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipUpdatedAt" | "aiClipPrompt" | "aiClipRequestId">>)[];
+    Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipUpdatedAt" | "aiClipPrompt" | "aiClipRequestId" | "plan" | "clipKey" | "narrationText">>)[];
 };
 
 /** How long a render waits for the Pinterest worker before going out with the placeholder image. */
 export const PINTEREST_WAIT_MS = 2 * 60 * 60 * 1000;
 
 function autopilotVisualSource(source: VisualSource, videoOnly = false): "POLLINATIONS" | "PEXELS" | "PINTEREST" {
+  // Real video only searches the licensed libraries; Pinterest's videos are mostly copyrighted.
+  if (videoOnly) return "PEXELS";
   if (source === VisualSource.PEXELS || source === VisualSource.PINTEREST) return source;
-  return videoOnly ? "PEXELS" : "POLLINATIONS";
+  return "POLLINATIONS";
+}
+
+/** Videos are made this many days ahead (AUTOPILOT_BUFFER_DAYS, default 3), so a bad day never leaves a slot empty. */
+export function bufferHours(): number {
+  const days = Number(optionalEnv("AUTOPILOT_BUFFER_DAYS", "3"));
+  return Number.isFinite(days) && days > 0 ? days * 24 : 0;
+}
+
+/** At most this many videos a day per channel (DAILY_VIDEO_LIMIT, default 1; 0 = no limit). */
+export function dailyVideoLimit(): number {
+  const n = Number(optionalEnv("DAILY_VIDEO_LIMIT", "1"));
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1;
 }
 
 /** Autopilot videos use real video only (footage, stock clips, Pinterest), never pictures, unless VIDEO_ONLY=off. */
@@ -236,6 +255,13 @@ function findWork(projects: WorkProject[], channels: Map<string, AutopilotChanne
     if (flowReady && p.status === ProjectStatus.ASSETS_READY && channel.flowHookClips && needsFlowPlan(p.scenes[0] as Parameters<typeof needsFlowPlan>[0])) {
       return { kind: "flowplan" as const, project: p, channel };
     }
+    // Real-video quality steps, before the video is packaged and rendered (not on Flow-only channels).
+    if (p.status === ProjectStatus.ASSETS_READY && !channel.flowOnly && videoOnlyEnabled()) {
+      if (qualityGateEnabled() && scenesToPrecheck(p.scenes.map((s) => ({ ...s, narrationText: s.narrationText ?? "" }))).length) return { kind: "precheck" as const, project: p, channel };
+      const quiet = p.scenes.find((s) => !s.locked && s.videoClipUrl && !readPlan(s.plan).soundChecked);
+      if (quiet) return { kind: "sound" as const, project: p, channel, sceneId: quiet.id };
+      if (channel.backgroundMusic !== false && p.musicUrl === null) return { kind: "music" as const, project: p, channel };
+    }
     // Creator Labs package the video (title, SEO, chapters) once, before it renders.
     if (p.status === ProjectStatus.ASSETS_READY && channel.autoLabs && !p.labsAppliedAt) return { kind: "package" as const, project: p, channel };
     if (p.status === ProjectStatus.ASSETS_READY && !channel.autopilotReview) return { kind: "dispatch" as const, project: p, channel };
@@ -310,8 +336,9 @@ async function findSlotsToPlan(channels: AutopilotChannel[], now: Date) {
   for (const channel of channels) {
     if (!channel.postingCron || !isValidCron(channel.postingCron)) continue;
     const taken = scheduled.filter((p) => p.channelId === channel.id).map((p) => p.scheduledFor!);
-    const slot = firstFreeSlot(channel, taken, now);
-    if (slot && slot.getTime() <= now.getTime() + channel.autopilotLeadHours * 3_600_000) due.push({ channel, slot });
+    const slot = firstFreeSlotPerDay(channel, taken, dailyVideoLimit(), now);
+    const lead = Math.max(channel.autopilotLeadHours, bufferHours());
+    if (slot && slot.getTime() <= now.getTime() + lead * 3_600_000) due.push({ channel, slot });
   }
   return due.sort((a, b) => a.slot.getTime() - b.slot.getTime());
 }
@@ -363,6 +390,36 @@ async function switchTopic(project: WorkProject, channel: AutopilotChannel): Pro
   const message = `"${old}": no real video found for every scene, so the slot moves to a new topic from ${source}: "${topic}" (switch ${switches + 1} of ${MAX_TOPIC_SWITCHES}).`;
   await log("info", "topicswitch", message, { projectId: project.id, channelId: channel.id });
   return message;
+}
+
+/**
+ * Real video only: autopilot videos that aren't on YouTube yet but have a scene with a picture
+ * instead of a clip get those scenes cleared (and the video reopened), so the fill finds real
+ * clips. Flow-only channels and locked scenes are left alone. Returns the videos it reopened.
+ */
+export async function redoPictureVideos(): Promise<string[]> {
+  if (!videoOnlyEnabled()) return [];
+  const projects = await prisma.videoProject.findMany({
+    where: {
+      autopilot: true,
+      youtubeVideoId: null,
+      status: { in: [ProjectStatus.SCRIPTED, ProjectStatus.ASSETS_READY, ProjectStatus.RENDERED, ProjectStatus.FAILED] },
+      channel: { flowOnly: false },
+      scenes: { some: { locked: false, videoClipUrl: null, imageUrl: { not: null } } },
+    },
+    select: { id: true, title: true, topic: true, scenes: { where: { locked: false, videoClipUrl: null, imageUrl: { not: null } }, select: { id: true } } },
+    take: 10,
+  });
+  const names: string[] = [];
+  for (const p of projects) {
+    await prisma.scene.updateMany({ where: { id: { in: p.scenes.map((s) => s.id) } }, data: { imageUrl: null, visualSource: VisualSource.PEXELS } });
+    await prisma.videoProject.update({
+      where: { id: p.id },
+      data: { status: ProjectStatus.SCRIPTED, renderedVideoUrl: null, thumbnailUrl: null, qualityScore: null, autopilotFailures: 0, autopilotRetryAt: null, lastError: null },
+    });
+    names.push(`"${p.title ?? p.topic}": ${p.scenes.length} scene${p.scenes.length === 1 ? "" : "s"}`);
+  }
+  return names;
 }
 
 let officerError: string | null = null;
@@ -427,6 +484,39 @@ async function tick(now: Date): Promise<TickResult> {
     officerError = `Mastermind officer failed: ${errorMessage(error).slice(0, 300)}`;
   }
   await pollMuapiClips(undefined, now).catch((error) => console.error("Muapi poll failed", error));
+  // Unpublished autopilot videos still holding pictures go back for real clips.
+  const redone = await redoPictureVideos().catch((error) => {
+    console.error("Picture sweep failed", error);
+    return [];
+  });
+  if (redone.length) {
+    const message = `Real video only: ${redone.length} unpublished video${redone.length === 1 ? "" : "s"} still had pictures and will get real clips (${redone.join("; ").slice(0, 600)}).`;
+    await log("info", "redo", message);
+    return { action: "repaired", message, more: true, swept };
+  }
+
+  // A finished autopilot render is watched by Gemini before it may be published.
+  const toCheck = await findVideoToReview(now);
+  if (toCheck) {
+    const ids = { projectId: toCheck.id, channelId: toCheck.channelId };
+    const name = `"${toCheck.title ?? toCheck.topic}"`;
+    try {
+      const r = await reviewRenderedProject(toCheck.id);
+      const message = r.passed
+        ? `${name} passed the quality check (${r.summary.slice(0, 400)}).`
+        : r.gaveUp
+          ? `${name} failed the quality check and won't be published automatically (${r.summary.slice(0, 400)}). It's in the studio for you.`
+          : `${name} scored ${r.score}/100; scenes ${r.redo.map((i) => i + 1).join(", ")} get new clips and it renders again.`;
+      await log(r.passed ? "info" : "error", "quality", message, ids);
+      return { action: "reviewed", message, more: true, swept, ...ids };
+    } catch (error) {
+      // Gemini or storage refused: try again in an hour, the video stays rendered.
+      await prisma.videoProject.update({ where: { id: toCheck.id }, data: { autopilotRetryAt: new Date(now.getTime() + PROVIDER_RETRY_MS) } });
+      const message = `${name}: quality check waiting (${errorMessage(error).slice(0, 300)}).`;
+      await log("error", "quality", message, ids);
+      return { action: "waiting", message, more: true, swept, ...ids };
+    }
+  }
 
   // Rendered videos waiting for YouTube go first: on auto-publish channels they shouldn't sit idle,
   // whether or not the channel also runs the autopilot.
@@ -513,11 +603,15 @@ async function tick(now: Date): Promise<TickResult> {
       autopilotRetryAt: true,
       scheduledFor: true,
       labsAppliedAt: true,
+      musicUrl: true,
       scenes: {
         orderBy: { sceneIndex: "asc" },
         select: {
           id: true,
           sceneIndex: true,
+          plan: true,
+          clipKey: true,
+          narrationText: true,
           locked: true,
           voiceAudioUrl: true,
           imageUrl: true,
@@ -545,6 +639,26 @@ async function tick(now: Date): Promise<TickResult> {
         const message = `${label(project)}: Creator Labs applied ${applied.join(", ") || "nothing"}${failed.length ? ` (skipped: ${failed.join("; ").slice(0, 300)})` : ""}.`;
         await log(failed.length && !applied.length ? "error" : "info", "packaged", message, ids);
         return { action: "packaged", message, more: true, swept, ...ids };
+      }
+      if (work.kind === "precheck") {
+        const { replaced, approved } = await precheckProject(project.id);
+        const message = replaced.length
+          ? `${label(project)}: clip check replaced ${replaced.length} scene${replaced.length === 1 ? "" : "s"} (${replaced.map((r) => `scene ${r.sceneIndex + 1}: ${r.reason}`).join("; ").slice(0, 600)}); ${approved} approved.`
+          : `${label(project)}: clip check approved ${approved} scene${approved === 1 ? "" : "s"}.`;
+        await log("info", "precheck", message, ids);
+        return { action: "filled", message, more: true, swept, ...ids };
+      }
+      if (work.kind === "sound") {
+        const r = await soundForScene(work.sceneId);
+        const message = `${label(project)}: scene ${r.sceneIndex + 1} sound: ${r.ownSound ? "the clip's own sound" : r.effect ? `matched effect "${r.effect}"` : "no matching effect, kept quiet"}.`;
+        await log("info", "sound", message, ids);
+        return { action: "filled", message, more: true, swept, ...ids };
+      }
+      if (work.kind === "music") {
+        const url = await musicForProject(project.id);
+        const message = `${label(project)}: ${url ? "background music picked" : "no fitting background music found; the video goes without"}.`;
+        await log("info", "music", message, ids);
+        return { action: "filled", message, more: true, swept, ...ids };
       }
       if (work.kind === "flowscenes") {
         const { queued } = await planFlowScenes(project.id);
@@ -755,7 +869,7 @@ export async function createVideoNow(channelId: string, now: Date = new Date(), 
     if (taken.some((p) => Math.abs(p.scheduledFor!.getTime() - at.getTime()) < 60_000)) throw new PipelineError("CONFLICT", "That slot already has a video.");
     slot = at;
   } else {
-    slot = firstFreeSlot(channel, taken.map((p) => p.scheduledFor!), now);
+    slot = firstFreeSlotPerDay(channel, taken.map((p) => p.scheduledFor!), dailyVideoLimit(), now);
   }
   const { topic, source } = await nextTopic(channel);
   const project = await prisma.videoProject.create({

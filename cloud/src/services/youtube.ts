@@ -119,9 +119,46 @@ type ProjectForMetadata = Pick<
 >;
 
 /** Snippet + status for videos.insert, following YouTube's field limits. */
+/**
+ * Credit lines for library clips, sound effects and music. Libraries that only ask for a mention
+ * (Pexels, Pixabay, Coverr) share one line; licenses that require attribution (CC BY, Wikimedia,
+ * Internet Archive, NASA, Freesound) get their own. Capped, so credits never crowd out the
+ * description that viewers and search read first.
+ */
+export function libraryCredits(
+  scenes: Array<Partial<Pick<Scene, "clipCredit" | "sfxCredit" | "clipHasAudio">>>,
+  musicCredit?: string | null,
+  maxChars = 1500,
+): string[] {
+  const simple = new Set<string>();
+  const own: string[] = [];
+  const add = (line: string | null | undefined) => {
+    const l = line?.trim();
+    if (!l) return;
+    const lib = /on Pexels\b/.test(l) ? "Pexels" : /on Pixabay\b/.test(l) ? "Pixabay" : /Coverr/.test(l) && !/^Music/.test(l) ? "Coverr" : null;
+    if (lib) simple.add(lib);
+    else if (!own.includes(l)) own.push(l);
+  };
+  for (const s of scenes) {
+    add(s.clipCredit);
+    if (!s.clipHasAudio) add(s.sfxCredit);
+  }
+  add(musicCredit);
+  const lines: string[] = [];
+  if (simple.size) lines.push(`Stock footage: ${[...simple].join(", ")}.`);
+  let used = lines.join("\n").length;
+  for (const line of own) {
+    if (used + line.length + 1 > maxChars) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.length ? ["Credits", ...lines] : [];
+}
+
 export function buildYouTubeMetadata(
-  project: ProjectForMetadata,
-  scenes: (Pick<Scene, "sceneIndex" | "durationSeconds"> & Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipPrompt" | "videoClipUrl">>)[],
+  project: ProjectForMetadata & Partial<Pick<VideoProject, "musicCredit">>,
+  scenes: (Pick<Scene, "sceneIndex" | "durationSeconds"> &
+    Partial<Pick<Scene, "aiClipEngine" | "aiClipStatus" | "aiClipPrompt" | "videoClipUrl" | "clipCredit" | "sfxCredit" | "clipHasAudio">>)[],
   channel: Pick<Channel, "language">,
   now: Date = new Date(),
 ): YouTubeVideoMetadata {
@@ -145,6 +182,10 @@ export function buildYouTubeMetadata(
   } else if (!/#shorts\b/i.test(`${title} ${description}`)) {
     description = `${description}\n\n#Shorts`.trim();
   }
+
+  // Library credits go last, after the text, chapters and hashtags that matter for search.
+  const library = libraryCredits(scenes, project.musicCredit);
+  if (library.length) description = `${description}\n\n${library.join("\n")}`.trim();
 
   // Only public videos are scheduled: YouTube makes a video public at publishAt, so scheduling a
   // private or unlisted one would publish it wider than the operator chose.

@@ -1,6 +1,7 @@
 import { PipelineError } from "@/lib/errors";
 import { rejectUnlessBearer } from "@/lib/runnerAuth";
 import { claimNextClip } from "@/services/wan2gp";
+import { ensureFootageSchema } from "@/lib/footageSchema";
 
 /**
  * Polled by the Pinterest worker (cloud/pinterest/), authenticated with
@@ -11,6 +12,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request): Promise<Response> {
   const denied = rejectUnlessBearer(request, "PINTEREST_WORKER_SECRET");
   if (denied) return denied;
+  await ensureFootageSchema();
 
   try {
     const job = await claimNextClip(new Date(), "PINTEREST");

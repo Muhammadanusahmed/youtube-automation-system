@@ -1,15 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const db = vi.hoisted(() => ({ videoProject: { findUnique: vi.fn(), updateMany: vi.fn(), update: vi.fn() } }));
+const db = vi.hoisted(() => ({ videoProject: { findUnique: vi.fn(), updateMany: vi.fn(), update: vi.fn(), findFirst: vi.fn() } }));
 const yt = vi.hoisted(() => ({ getChannelAccessToken: vi.fn(), buildYouTubeMetadata: vi.fn(), wantedVisibility: vi.fn() }));
-const upload = vi.hoisted(() => ({ uploadVideoToYouTube: vi.fn() }));
+const upload = vi.hoisted(() => ({ uploadVideoToYouTube: vi.fn(), setYouTubeThumbnail: vi.fn() }));
 const vis = vi.hoisted(() => ({ fetchVideoVisibility: vi.fn(), isLockedPrivate: vi.fn() }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 vi.mock("./youtube", () => yt);
 vi.mock("@/worker/youtubeUpload", () => upload);
 vi.mock("./youtubeVisibility", () => vis);
 
-import { publishRenderedProject } from "./publish";
+import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
 
 const PROJECT = {
   id: "p1",
@@ -61,5 +61,25 @@ describe("publishRenderedProject", () => {
     upload.uploadVideoToYouTube.mockRejectedValue(new Error("quotaExceeded"));
     await expect(publishRenderedProject("p1")).rejects.toThrow(/quotaExceeded/);
     expect(db.videoProject.update.mock.calls[0][0].data.lastError).toMatch(/Publishing to YouTube failed: quotaExceeded/);
+  });
+});
+
+describe("quality gate and thumbnail", () => {
+  it("only auto-publishes autopilot videos that passed the quality check", async () => {
+    db.videoProject.findFirst.mockResolvedValue(null);
+    await findVideoToAutoPublish(new Date("2026-12-17T00:00:00Z"));
+    const where = db.videoProject.findFirst.mock.calls[0][0].where;
+    expect(where.AND).toContainEqual({ OR: [{ autopilot: false }, { qualityScore: { gte: 70 } }] });
+  });
+
+  it("sets the rendered thumbnail on YouTube after the upload", async () => {
+    db.videoProject.findUnique.mockResolvedValue({ ...PROJECT, thumbnailUrl: "https://cdn/thumb.jpg" });
+    upload.uploadVideoToYouTube.mockResolvedValue({ videoId: "vid123", visibility: null });
+    vis.fetchVideoVisibility.mockResolvedValue(null);
+    vis.isLockedPrivate.mockReturnValue(false);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array(10), { status: 200 })));
+    await publishRenderedProject("p1");
+    expect(upload.setYouTubeThumbnail).toHaveBeenCalledWith(expect.objectContaining({ videoId: "vid123", accessToken: "token" }));
+    vi.unstubAllGlobals();
   });
 });

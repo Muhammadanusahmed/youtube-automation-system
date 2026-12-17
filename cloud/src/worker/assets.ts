@@ -20,6 +20,10 @@ const EXTENSIONS: Record<string, string> = {
   "image/png": "png",
   "image/webp": "webp",
   "video/mp4": "mp4",
+  "video/webm": "webm",
+  "audio/ogg": "ogg",
+  "audio/x-wav": "wav",
+  "audio/flac": "flac",
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +85,8 @@ export async function prepareRenderProps(job: RenderJob, publicDir: string, opti
     // With a clip, the still is only a fallback; skip downloading it.
     const image = !video && scene.imageUrl ? await downloadFile(scene.imageUrl, `${prefix}-image`, options.downloadOptions) : null;
     if (!video && !image) throw new Error(`Scene ${scene.sceneIndex + 1} has no visual to render.`);
+    // A sound effect is a nice-to-have: a failed download leaves the scene without it.
+    const sfx = scene.sfxUrl ? await downloadFile(scene.sfxUrl, `${prefix}-sfx`, options.downloadOptions).catch(() => null) : null;
 
     return {
       audioSrc: path.basename(audio),
@@ -89,9 +95,16 @@ export async function prepareRenderProps(job: RenderJob, publicDir: string, opti
       videoDurationSeconds: video ? await options.measureVideo(video) : null,
       durationSeconds: scene.durationSeconds,
       words: scene.words,
+      clipAudio: Boolean(video && scene.clipAudio),
+      videoStartSeconds: scene.clipStartSeconds ?? null,
+      sfxSrc: sfx ? path.basename(sfx) : null,
+      edit: scene.edit ?? null,
+      onScreenText: scene.onScreenText ?? null,
+      emphasis: scene.emphasis ?? [],
     };
   });
+  const music = job.musicUrl ? await downloadFile(job.musicUrl, path.join(publicDir, "music"), options.downloadOptions).catch(() => null) : null;
 
   const brand = job.brand ? { name: job.brand.name, color: job.brand.color, avatarSrc: job.brand.avatarUrl, cta: job.brand.cta } : null;
-  return { format: job.format, captions: job.captions, scenes, brand };
+  return { format: job.format, captions: job.captions, scenes, brand, musicSrc: music ? path.basename(music) : null };
 }
