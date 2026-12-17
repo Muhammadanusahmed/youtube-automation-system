@@ -129,7 +129,7 @@ async function seenIds(): Promise<Set<string>> {
 export function buildScoutEmail(found: Array<Campaign & { detail: CampaignDetail | null }>) {
   const subject = `Campaign scout: ${found.length} nayi gaming campaign${found.length === 1 ? "" : "s"}`;
   const text = [
-    "Assalam o Alaikum Hamza,",
+    "Assalam o Alaikum Anus,",
     "",
     "Content Rewards par ye nayi gaming campaigns mili hain:",
     "",
@@ -225,7 +225,7 @@ export async function remindCampaignSubmit(projectId: string, youtubeVideoId: st
   const result = await sendEmail({
     subject: `Submit karein: ${creator.name} ka clip YouTube par`,
     text: [
-      "Assalam o Alaikum Hamza,",
+      "Assalam o Alaikum Anus,",
       "",
       `${creator.name} ki campaign ka clip upload ho gaya: "${project.title ?? "clip"}".`,
       `Public hoga: ${live}. Public hone ke 30 minute ke andar campaign par submit karein.`,

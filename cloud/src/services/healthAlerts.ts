@@ -223,7 +223,7 @@ async function newProblems(problems: Problem[], now: Date): Promise<Problem[]> {
 export function buildAlertEmail(problems: Problem[], appUrl: string | undefined) {
   const subject = problems.length === 1 ? `Lumen alert: ${problems[0].title}` : `Lumen alert: ${problems.length} masle channel ko rok rahe hain`;
   const text = [
-    "Assalam o Alaikum Hamza,",
+    "Assalam o Alaikum Anus,",
     "",
     "Lumen ko ye masle mile hain jo channel ki uploads rok sakte hain:",
     "",
@@ -293,7 +293,7 @@ export async function sendTestAlert(now: Date = new Date()): Promise<{ sent: boo
   const url = studioUrl();
   const result = await sendEmail({
     subject: "Lumen test email: alerts chal rahe hain",
-    text: ["Assalam o Alaikum Hamza,", "", "Ye test email hai. Jab bhi koi masla aayega, Lumen isi tarah email karega.", "", ...status, url ? `Studio: ${url.replace(/\/+$/, "")}/stuck` : "", "", "- Lumen"].join("\n"),
+    text: ["Assalam o Alaikum Anus,", "", "Ye test email hai. Jab bhi koi masla aayega, Lumen isi tarah email karega.", "", ...status, url ? `Studio: ${url.replace(/\/+$/, "")}/stuck` : "", "", "- Lumen"].join("\n"),
   });
   return { ...result, problems };
 }
