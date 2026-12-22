@@ -17,6 +17,27 @@ export function geminiModels(): string[] {
 /** Gemini's structured output accepts a JSON-Schema subset; drop keywords it may reject. */
 const UNSUPPORTED_SCHEMA_KEYS = new Set(["$schema", "minLength", "maxLength", "pattern"]);
 
+/** Keys that make a schema heavier for Gemini without changing its shape; `parse` still checks them. */
+const HEAVY_SCHEMA_KEYS = new Set([...UNSUPPORTED_SCHEMA_KEYS, "minItems", "maxItems", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "description", "additionalProperties", "format"]);
+
+/** The same schema without limits and descriptions, for when Gemini finds the full one too complex. */
+export function simplifySchema(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(simplifySchema);
+  if (node && typeof node === "object") {
+    return Object.fromEntries(
+      Object.entries(node)
+        .filter(([key]) => !HEAVY_SCHEMA_KEYS.has(key))
+        .map(([key, value]) => [key, key === "properties" ? Object.fromEntries(Object.entries(value as object).map(([p, v]) => [p, simplifySchema(v)])) : simplifySchema(value)]),
+    );
+  }
+  return node;
+}
+
+/** A 400 about the API key itself: no other request shape will help. */
+function isKeyError(error: unknown): boolean {
+  return /API[ _]?key|API_KEY_INVALID|location is not supported/i.test(errorMessage(error));
+}
+
 export function sanitizeSchema(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(sanitizeSchema);
   if (node && typeof node === "object") {
@@ -87,28 +108,42 @@ export async function generateGeminiJson<T>(request: GeminiJsonRequest<T>): Prom
   const retryDelayMs = request.retryDelayMs ?? 1500;
   const failures: string[] = [];
 
+  // Gemini answers 400 when a response schema is too big or complex for it ("too many states").
+  // Then the request is tried again with a plainer schema, and finally with the schema written into
+  // the prompt instead: the answer is still validated by `parse`.
+  const schemas: Array<{ schema: unknown; prompt: string }> = [
+    { schema: request.responseJsonSchema, prompt: request.prompt },
+    { schema: simplifySchema(request.responseJsonSchema), prompt: request.prompt },
+    { schema: undefined, prompt: `${request.prompt}\n\nAnswer with JSON only, matching this JSON schema:\n${JSON.stringify(simplifySchema(request.responseJsonSchema))}` },
+  ];
+  let shape = 0;
+
   for (const [k, key] of keys.entries()) {
     const client = request.client ?? new GoogleGenAI({ apiKey: key! });
     let quotaOnly = true;
     for (const model of models) {
       for (let attempt = 1; attempt <= 2; attempt++) {
+        const { schema, prompt } = schemas[shape];
         try {
           const response = await client.models.generateContent({
             model,
-            contents: request.parts?.length
-              ? ([{ role: "user", parts: [...request.parts, { text: request.prompt }] }] as never)
-              : request.prompt,
+            contents: request.parts?.length ? ([{ role: "user", parts: [...request.parts, { text: prompt }] }] as never) : prompt,
             config: {
               ...request.config,
               systemInstruction: request.systemInstruction,
               responseMimeType: "application/json",
-              responseJsonSchema: request.responseJsonSchema,
+              ...(schema === undefined ? {} : { responseJsonSchema: schema }),
             },
           });
           return { model, value: request.parse(response.text) };
         } catch (error) {
           const status = httpStatusOf(error);
           failures.push(`${keys.length > 1 ? `key ${k + 1} ` : ""}${model} (attempt ${attempt}): ${errorMessage(error)}`);
+          if (status === 400 && shape < schemas.length - 1 && !isKeyError(error)) {
+            shape++;
+            attempt--; // the same model again, with the plainer request
+            continue;
+          }
           if (status === 400 || status === 401 || status === 403) {
             // Bad key, disabled API or malformed request: retrying or switching models won't help.
             throw new PipelineError("PROVIDER", `Gemini rejected the request (${status}): ${errorMessage(error)}`, { cause: error });
