@@ -15,6 +15,8 @@ export interface FootageWorkerConfig {
   appUrl: string;
   secret: string;
   cookiesFile?: string;
+  /** Read YouTube cookies straight from a logged-in browser on this computer (yt-dlp --cookies-from-browser), e.g. "chrome" or "chrome:Profile 2". */
+  cookiesBrowser?: string;
   /** Stop claiming new scenes after this long, so the job ends inside its timeout. */
   budgetMs: number;
 }
@@ -29,6 +31,7 @@ export function readFootageWorkerConfig(env: Record<string, string | undefined> 
     appUrl: need("APP_URL").replace(/\/+$/, ""),
     secret: need("RENDER_WEBHOOK_SECRET"),
     cookiesFile: env.YOUTUBE_COOKIES_FILE || undefined,
+    cookiesBrowser: env.YOUTUBE_COOKIES_BROWSER?.trim() || undefined,
     budgetMs: 40 * 60 * 1000,
   };
 }
@@ -93,7 +96,7 @@ export function fillFilter(src: { width: number; height: number }, out: { width:
 }
 
 /** yt-dlp arguments for just the planned section (a little padding for an exact cut). */
-export function downloadArgs(spec: FootageSpec, out: string, cookiesFile?: string): string[] {
+export function downloadArgs(spec: FootageSpec, out: string, cookiesFile?: string, cookiesBrowser?: string): string[] {
   const from = Math.max(0, spec.start - 1);
   return [
     "--no-playlist",
@@ -106,7 +109,7 @@ export function downloadArgs(spec: FootageSpec, out: string, cookiesFile?: strin
     "--force-keyframes-at-cuts",
     "-o",
     out,
-    ...(cookiesFile ? ["--cookies", cookiesFile] : []),
+    ...(cookiesBrowser ? ["--cookies-from-browser", cookiesBrowser] : cookiesFile ? ["--cookies", cookiesFile] : []),
     `https://www.youtube.com/watch?v=${spec.videoId}`,
   ];
 }
@@ -116,7 +119,7 @@ async function cutOne(cfg: FootageWorkerConfig, job: FootageJob, dir: string): P
   if (!spec) throw new Error("The scene's footage plan is unreadable.");
   const raw = path.join(dir, `${job.sceneId}-src.mp4`);
   const out = path.join(dir, `${job.sceneId}.mp4`);
-  await run("yt-dlp", downloadArgs(spec, raw, cfg.cookiesFile));
+  await run("yt-dlp", downloadArgs(spec, raw, cfg.cookiesFile, cfg.cookiesBrowser));
   const probe = await run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", raw]);
   const [width, height] = probe.trim().split("x").map(Number);
   if (!width || !height) throw new Error("Could not read the downloaded video's size.");

@@ -198,6 +198,16 @@ describe("nudgeFootageWorker", () => {
   });
 });
 
+describe("local footage worker", () => {
+  it("never starts GitHub when the worker runs on the operator's computer", async () => {
+    vi.stubEnv("FOOTAGE_WORKER", "local");
+    db.scene.count.mockResolvedValue(2);
+    db.workerHeartbeat.findUnique.mockResolvedValue(null);
+    expect(await nudgeFootageWorker(NOW)).toBe(false);
+    expect(dispatcher.dispatchRepositoryEvent).not.toHaveBeenCalled();
+  });
+});
+
 describe("footage contract", () => {
   const spec = { videoId: "aaaaaaaaaaa", start: 1, end: 5, focusX: 0.5, credit: "Gamer (https://youtube.com/@gamer)", license: "cc-by" };
 

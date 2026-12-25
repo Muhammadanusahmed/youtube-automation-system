@@ -198,6 +198,11 @@ export async function matchScenesToFootage(scenes: SceneForFootage[], sources: F
   return normalizeMatches(value, scenes, sources);
 }
 
+/** FOOTAGE_WORKER=local: the footage worker runs on the operator's computer (home internet, browser cookies), so GitHub isn't started. */
+export function localFootageWorker(): boolean {
+  return optionalEnv("FOOTAGE_WORKER", "github") === "local";
+}
+
 /** Real footage is tried first unless FOOTAGE_FIRST=off (it needs Gemini to watch the sources). */
 export function footageEnabled(): boolean {
   return optionalEnv("FOOTAGE_FIRST", "on") !== "off" && Boolean(optionalEnv("GEMINI_API_KEY"));
@@ -264,7 +269,7 @@ export async function planFootage(projectId: string, now: Date = new Date(), cli
     open.filter((s) => !matches.some((m) => m.sceneId === s.id)).map((s) => s.id),
     "None of the footage fit this scene.",
   );
-  if (matches.length) await dispatchRepositoryEvent(FOOTAGE_EVENT_TYPE, {}).catch((error) => console.error("Footage worker dispatch failed", error));
+  if (matches.length && !localFootageWorker()) await dispatchRepositoryEvent(FOOTAGE_EVENT_TYPE, {}).catch((error) => console.error("Footage worker dispatch failed", error));
   return {
     sources: sources.length,
     matched: matches.length,
@@ -278,6 +283,7 @@ const NUDGE_EVERY_MS = 20 * 60 * 1000;
 
 /** Footage waiting with no worker on it (a dispatch got lost): start the worker again, at most every 20 minutes. */
 export async function nudgeFootageWorker(now: Date = new Date()): Promise<boolean> {
+  if (localFootageWorker()) return false; // the operator's computer polls on its own schedule
   const waiting = await prisma.scene.count({
     where: { aiClipEngine: FOOTAGE_ENGINE, aiClipStatus: AiClipStatus.QUEUED, aiClipUpdatedAt: { lt: new Date(now.getTime() - 10 * 60 * 1000) } },
   });

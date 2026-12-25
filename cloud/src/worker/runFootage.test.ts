@@ -31,6 +31,15 @@ describe("downloadArgs", () => {
   });
 });
 
+describe("browser cookies", () => {
+  it("reads cookies from the browser instead of a file when set", () => {
+    const args = downloadArgs(SPEC, "/tmp/a.mp4", "/tmp/c.txt", "chrome:Profile 2");
+    expect(args).toEqual(expect.arrayContaining(["--cookies-from-browser", "chrome:Profile 2"]));
+    expect(args).not.toContain("--cookies");
+    expect(readFootageWorkerConfig({ APP_URL: "https://a", RENDER_WEBHOOK_SECRET: "s", YOUTUBE_COOKIES_BROWSER: "chrome" }).cookiesBrowser).toBe("chrome");
+  });
+});
+
 describe("readFootageWorkerConfig", () => {
   it("needs the app's address and the runner secret", () => {
     expect(() => readFootageWorkerConfig({ RENDER_WEBHOOK_SECRET: "s" })).toThrow("APP_URL");

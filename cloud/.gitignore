@@ -19,3 +19,4 @@ next-env.d.ts
 
 # render worker scratch output
 /render-out/
+.env.footage
