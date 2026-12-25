@@ -23,6 +23,7 @@ vi.mock("./labsAutomation", () => labs);
 vi.mock("./overdue", () => ({ rescheduleOverdue: vi.fn(async () => 0) }));
 vi.mock("./stuck", () => ({ autoTrashStale: vi.fn(async () => []) }));
 vi.mock("./clipAutopilot", () => ({ autoClipStep: vi.fn(async () => null) }));
+vi.mock("./trendRadar", () => ({ runTrendRadar: vi.fn(async () => 0), latestTrendBrief: vi.fn(async () => null) }));
 vi.mock("./campaignScout", () => ({ remindCampaignSubmit: vi.fn(async () => false), runCampaignScout: vi.fn(async () => null) }));
 vi.mock("./healthAlerts", () => ({ recordAutopilotHeartbeat: vi.fn(async () => {}), runHealthCheck: vi.fn(async () => null) }));
 vi.mock("./officer", () => ({ runOfficer: vi.fn(async () => ({ resolved: [], open: [] })) }));

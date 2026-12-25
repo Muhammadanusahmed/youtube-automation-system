@@ -17,6 +17,7 @@ import { autoTrashStale } from "./stuck";
 import { recordAutopilotHeartbeat, runHealthCheck } from "./healthAlerts";
 import { autoClipStep } from "./clipAutopilot";
 import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
+import { latestTrendBrief, runTrendRadar } from "./trendRadar";
 import { footageEnabled, needsFootagePlan, nudgeFootageWorker, planFootage } from "./footage";
 import { footagePending } from "./footageContract";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
@@ -366,6 +367,7 @@ async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promi
     channelPrompt: channel.defaultScriptPrompt,
     performanceNotes: channel.learnFromAnalytics ? channel.performanceNotes : null,
     growth: growthBrief("topic", channel.growthGoal, channel.mastermind ? channel.mastermindNotes : null),
+    trends: await latestTrendBrief(channel.id).catch(() => null),
     recentTopics: [...avoid, ...recent.flatMap((p) => [p.title, p.topic].filter((t): t is string => Boolean(t)))],
   });
   return { topic, source: "Gemini" };
@@ -452,6 +454,8 @@ export async function autopilotTick(now: Date = new Date()): Promise<TickResult>
   await runHealthCheck(now).catch((error) => console.error("Health check failed", error));
   // Once a day: new gaming campaigns on Content Rewards, emailed to the operator.
   await runCampaignScout(now).catch((error) => console.error("Campaign scout failed", error));
+  // Once a day: what wins in each channel's niche right now, for the topic planner.
+  await runTrendRadar(now).catch((error) => console.error("Trend radar failed", error));
   // Footage waiting with no worker on it: start the footage worker again.
   await nudgeFootageWorker(now).catch((error) => console.error("Footage worker nudge failed", error));
   const result = await tick(now);

@@ -21,6 +21,8 @@ export interface TopicRequest {
   performanceNotes?: string | null;
   /** Growth goal brief and the Growth Lab mastermind's strategy (see growthGoal.ts). */
   growth?: string | null;
+  /** The trend radar's brief: what wins in the niche this week and which of our videos to build on. */
+  trends?: string | null;
   /** Newest first. The planner must not repeat or paraphrase these. */
   recentTopics: string[];
 }
@@ -35,6 +37,9 @@ export function buildTopicPrompt(req: TopicRequest): { system: string; prompt: s
     req.channelPrompt?.trim() ? `Channel style guide:\n${req.channelPrompt.trim()}` : "",
     req.performanceNotes?.trim() ? `Lessons from this channel's YouTube performance (apply them):\n${req.performanceNotes.trim()}` : "",
     req.growth?.trim() ?? "",
+    req.trends?.trim()
+      ? `Trend radar from real YouTube data this week. Prefer a topic that rides one of these hot subjects or doubles down on one of our winners, with our own angle:\n${req.trends.trim()}`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
