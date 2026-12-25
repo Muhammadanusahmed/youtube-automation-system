@@ -507,7 +507,8 @@ async function tick(now: Date): Promise<TickResult> {
         : r.gaveUp
           ? `${name} failed the quality check and won't be published automatically (${r.summary.slice(0, 400)}). It's in the studio for you.`
           : `${name} scored ${r.score}/100; scenes ${r.redo.map((i) => i + 1).join(", ")} get new clips and it renders again.`;
-      await log(r.passed ? "info" : "error", "quality", message, ids);
+      // A low score that gets new clips is the gate doing its job, not a failure: only giving up alerts.
+      await log(r.gaveUp ? "error" : "info", "quality", message, ids);
       return { action: "reviewed", message, more: true, swept, ...ids };
     } catch (error) {
       // Gemini or storage refused: try again in an hour, the video stays rendered.
