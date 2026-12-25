@@ -52,11 +52,20 @@ export function footageCredits(
 /** How long a video waits for its footage before the scene falls back to stock footage. */
 export const FOOTAGE_WAIT_MS = 2 * 60 * 60 * 1000;
 
+/**
+ * FOOTAGE_WAIT_HOURS overrides the wait, e.g. 48 when the footage worker runs on a laptop that is
+ * often off: videos are made days ahead, so their scenes can wait for the laptop to come back.
+ */
+export function footageWaitMs(env: Record<string, string | undefined> = process.env): number {
+  const hours = Number(env.FOOTAGE_WAIT_HOURS);
+  return Number.isFinite(hours) && hours > 0 ? Math.min(hours, 168) * 3_600_000 : FOOTAGE_WAIT_MS;
+}
+
 /** The footage worker is about to deliver this scene's clip. */
 export function footagePending(
   scene: { aiClipEngine?: string | null; aiClipStatus?: string | null; aiClipUpdatedAt?: Date | null },
   now: number = Date.now(),
 ): boolean {
   if (scene.aiClipEngine !== FOOTAGE_ENGINE || (scene.aiClipStatus !== "QUEUED" && scene.aiClipStatus !== "RUNNING")) return false;
-  return now - (scene.aiClipUpdatedAt?.getTime() ?? 0) < FOOTAGE_WAIT_MS;
+  return now - (scene.aiClipUpdatedAt?.getTime() ?? 0) < footageWaitMs();
 }

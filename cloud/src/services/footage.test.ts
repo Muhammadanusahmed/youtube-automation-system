@@ -226,6 +226,14 @@ describe("footage contract", () => {
     expect(footageCredits([{ ...done, aiClipPrompt: JSON.stringify({ ...spec, license: "permission" }) }])[0]).toContain("used with the creator's permission");
   });
 
+  it("waits longer when FOOTAGE_WAIT_HOURS says so", () => {
+    vi.stubEnv("FOOTAGE_WAIT_HOURS", "48");
+    const queued = { aiClipEngine: "FOOTAGE", aiClipStatus: "QUEUED", aiClipUpdatedAt: NOW };
+    expect(footagePending(queued, NOW.getTime() + 47 * 3_600_000)).toBe(true);
+    expect(footagePending(queued, NOW.getTime() + 49 * 3_600_000)).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
   it("waits for queued footage for two hours only", () => {
     const queued = { aiClipEngine: "FOOTAGE", aiClipStatus: "QUEUED", aiClipUpdatedAt: NOW };
     expect(footagePending(queued, NOW.getTime() + 60_000)).toBe(true);
