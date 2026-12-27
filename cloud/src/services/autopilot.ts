@@ -18,6 +18,7 @@ import { recordAutopilotHeartbeat, runHealthCheck } from "./healthAlerts";
 import { autoClipStep } from "./clipAutopilot";
 import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
 import { latestTrendBrief, runTrendRadar } from "./trendRadar";
+import { topicGuard } from "./topicGuard";
 import { footageEnabled, needsFootagePlan, nudgeFootageWorker, planFootage } from "./footage";
 import { footagePending } from "./footageContract";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
@@ -357,9 +358,10 @@ async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promi
     where: { channelId: channel.id },
     orderBy: { createdAt: "desc" },
     take: 40,
-    select: { topic: true, title: true },
+    select: { topic: true, title: true, createdAt: true, publishedAt: true, viewCount: true },
   });
-  const { topic } = await proposeTopic({
+  const guard = topicGuard(recent, channel.niche);
+  const request = {
     niche: channel.niche,
     targetAudience: channel.targetAudience,
     language: channel.language,
@@ -368,9 +370,17 @@ async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promi
     performanceNotes: channel.learnFromAnalytics ? channel.performanceNotes : null,
     growth: growthBrief("topic", channel.growthGoal, channel.mastermind ? channel.mastermindNotes : null),
     trends: await latestTrendBrief(channel.id).catch(() => null),
+    tiredWords: guard.tired,
+    winners: guard.winners,
+    experiment: guard.experiment,
     recentTopics: [...avoid, ...recent.flatMap((p) => [p.title, p.topic].filter((t): t is string => Boolean(t)))],
+  };
+  // Gemini gets a second round when it keeps reaching for a banned subject.
+  const { topic } = await proposeTopic(request).catch((error) => {
+    if (/overdone subject/.test(errorMessage(error))) return proposeTopic(request);
+    throw error;
   });
-  return { topic, source: "Gemini" };
+  return { topic, source: guard.experiment ? "Gemini (experiment: a new subject)" : "Gemini" };
 }
 
 /**

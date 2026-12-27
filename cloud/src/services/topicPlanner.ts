@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { VideoFormat } from "@/generated/prisma/enums";
+import { tiredWordsIn } from "./topicGuard";
 import { generateGeminiJson, parseJsonText, sanitizeSchema, type GeminiClient } from "./gemini";
 
 /** Gemini picks the next video for a channel when the operator's topic backlog is empty. */
@@ -23,6 +24,12 @@ export interface TopicRequest {
   growth?: string | null;
   /** The trend radar's brief: what wins in the niche this week and which of our videos to build on. */
   trends?: string | null;
+  /** Overused or underperforming subject words (topicGuard): a topic using one is refused. */
+  tiredWords?: string[];
+  /** Titles of the channel's best videos, to build on. */
+  winners?: string[];
+  /** Try a subject the channel has never covered. */
+  experiment?: boolean;
   /** Newest first. The planner must not repeat or paraphrase these. */
   recentTopics: string[];
 }
@@ -47,6 +54,14 @@ export function buildTopicPrompt(req: TopicRequest): { system: string; prompt: s
     `Format: ${req.format === "SHORT" ? "a YouTube Short under 60 seconds" : "a 6-8 minute long-form video"}.`,
     req.targetAudience?.trim() ? `Audience: ${req.targetAudience.trim()}.` : "",
     `Write the topic in language: ${req.language ?? "en"}.`,
+    req.tiredWords?.length
+      ? `Banned subjects (overdone lately or viewers didn't watch them): ${req.tiredWords.join(", ")}. Do not use these words or these subjects at all; pick something clearly different.`
+      : "",
+    req.experiment
+      ? "This video is an experiment: pick a subject this channel has never covered, still in the niche, that the trend radar or the niche's audience suggests could do well."
+      : req.winners?.length
+        ? `Our best videos so far (make something viewers of these would also click, without repeating them):\n${req.winners.map((w) => `- ${w}`).join("\n")}`
+        : "",
     req.recentTopics.length
       ? `Already covered (do not repeat or closely paraphrase):\n${req.recentTopics.slice(0, 40).map((t) => `- ${t}`).join("\n")}`
       : "This is the channel's first video.",
@@ -56,13 +71,15 @@ export function buildTopicPrompt(req: TopicRequest): { system: string; prompt: s
   return { system, prompt };
 }
 
-export function parseTopic(text: string | undefined, recentTopics: string[]): string {
+export function parseTopic(text: string | undefined, recentTopics: string[], guard?: { tiredWords?: string[]; niche?: string }): string {
   const parsed = TopicSchema.safeParse(parseJsonText(text));
   if (!parsed.success) throw new Error(`Gemini topic did not match the schema: ${z.prettifyError(parsed.error)}`);
   const topic = parsed.data.topic.replace(/\s+/g, " ").trim();
   if (recentTopics.some((t) => normalise(t) === normalise(topic))) {
     throw new Error(`Gemini repeated a recent topic: "${topic}"`); // retried by generateGeminiJson
   }
+  const tired = guard?.tiredWords?.length ? tiredWordsIn(topic, guard.tiredWords, guard.niche ?? "") : [];
+  if (tired.length) throw new Error(`Gemini picked an overdone subject (${tired.join(", ")}): "${topic}"`); // retried
   return topic;
 }
 
@@ -76,7 +93,7 @@ export async function proposeTopic(
     systemInstruction: system,
     prompt,
     responseJsonSchema: TOPIC_JSON_SCHEMA,
-    parse: (text) => parseTopic(text, req.recentTopics),
+    parse: (text) => parseTopic(text, req.recentTopics, { tiredWords: req.tiredWords, niche: req.niche }),
     ...options,
   });
   return { topic: value, model };
