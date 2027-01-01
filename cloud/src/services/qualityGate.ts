@@ -6,6 +6,7 @@ import { PipelineError, errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { generateGeminiJson, parseJsonText, sanitizeSchema, uploadGeminiFile, type GeminiClient } from "./gemini";
 import { mergePlan, readPlan } from "./scenePlan";
+import { estimateSpeechSeconds } from "./scriptGenerator";
 import { FPS, INTRO_FRAMES, sceneFrames } from "../../remotion/timeline";
 
 /**
@@ -17,11 +18,13 @@ import { FPS, INTRO_FRAMES, sceneFrames } from "../../remotion/timeline";
  *   after render   Gemini watches the finished video (picture, sound, captions, editing) and scores
  *                  it 0-100. At QUALITY_MIN_SCORE (default 70) or more it may be published; below,
  *                  the scenes it names get new clips and the video renders again, at most
- *                  MAX_QUALITY_ROUNDS times. A video that still fails is kept for the operator and
+ *                  MAX_QUALITY_ROUNDS times. A scene whose one long clip drags is split instead:
+ *                  its line is spoken over two different clips (videos start with one clip per
+ *                  line; only a line the review says drags gets two). A video that still fails is kept for the operator and
  *                  never published automatically.
  */
 
-export const MAX_QUALITY_ROUNDS = 2;
+export const MAX_QUALITY_ROUNDS = 3;
 /** A clip whose frame fits its narration less than this (0-100) is replaced before render. */
 export const MIN_SCENE_FIT = 40;
 const MAX_REVIEW_BYTES = 300 * 1024 * 1024;
@@ -209,7 +212,16 @@ const ReviewSchema = z.object({
   summary: z.string().describe("One or two sentences on the video's quality."),
   problems: z.array(z.string()).describe("Concrete problems, worst first. Empty when there are none."),
   badScenes: z
-    .array(z.object({ index: z.number().int(), problem: z.string() }))
+    .array(
+      z.object({
+        index: z.number().int(),
+        problem: z.string(),
+        fix: z
+          .enum(["new clip", "split"])
+          .optional()
+          .describe('"split" when one clip runs too long for its line so it drags or feels static (the line then gets two different clips); otherwise "new clip".'),
+      }),
+    )
     .describe("Scenes (by number from the list) whose clip, sound or edit must be replaced. Empty when none."),
 });
 export type Review = z.infer<typeof ReviewSchema>;
@@ -250,6 +262,7 @@ export async function reviewVideo(
         ...input.timeline,
         "Watch and listen to the whole video and judge it as a viewer would: does every shot move (no still pictures), fit what is said, and look good (no watermarks, no unrelated or repeated shots)?",
         "Are the voice, sound effects and music clear and fitting (no wrong sounds, nothing too loud)? Are captions readable and in sync? Is the editing smooth (no glitches, black frames, frozen shots, jarring cuts)? Does the opening grab attention in 3 seconds?",
+        "Does the picture change often enough to hold attention? If one clip stays on screen too long for its line and the scene drags, mark that scene's fix \"split\" (it gets two different clips); a clip that is wrong or ugly gets \"new clip\".",
         "Score 0-100 and list the scenes that must be redone.",
       ].join("\n"),
       parts: [part],
@@ -334,7 +347,10 @@ export async function reviewRenderedProject(projectId: string, options: { client
     });
     return { passed: false, score, redo: [], gaveUp: true, summary: notes };
   }
-  for (const scene of project.scenes.filter((s) => redo.includes(s.sceneIndex))) {
+  const splitWanted = new Set(review.badScenes.filter((b) => b.fix === "split").map((b) => b.index));
+  // Highest index first, so splitting a scene never moves one still waiting for its turn.
+  for (const scene of project.scenes.filter((s) => redo.includes(s.sceneIndex)).sort((a, b) => b.sceneIndex - a.sceneIndex)) {
+    if (splitWanted.has(scene.sceneIndex) && (await splitScene(scene, project.scenes))) continue;
     await prisma.scene.update({ where: { id: scene.id }, data: rejectClip(scene) });
   }
   await prisma.videoProject.update({
@@ -342,4 +358,53 @@ export async function reviewRenderedProject(projectId: string, options: { client
     data: { status: ProjectStatus.SCRIPTED, qualityRounds: rounds, qualityNotes: notes, renderedVideoUrl: null, thumbnailUrl: null },
   });
   return { passed: false, score, redo, gaveUp: false, summary: notes };
+}
+
+/** Where to cut a line in two: at a comma or full stop near the middle, else at the middle word. */
+export function splitNarration(text: string): [string, string] | null {
+  const words = text.trim().split(/\s+/);
+  if (words.length < 8) return null;
+  const mid = words.length / 2;
+  let best = -1;
+  for (let i = 2; i <= words.length - 3; i++) {
+    if (/[,;:.!?\u2014-]$/.test(words[i]) && (best < 0 || Math.abs(i + 1 - mid) < Math.abs(best + 1 - mid))) best = i;
+  }
+  const cut = best >= 0 && Math.abs(best + 1 - mid) <= words.length / 4 ? best + 1 : Math.round(mid);
+  return [words.slice(0, cut).join(" "), words.slice(cut).join(" ")];
+}
+
+type SplittableScene = Prisma.SceneGetPayload<object>;
+
+/**
+ * Speak one scene's line over two clips: the first half keeps the clip, the second half becomes a
+ * new scene that finds a clip of its own. Both get a new voiceover on the next fill.
+ */
+export async function splitScene(scene: SplittableScene, all: Array<{ id: string; sceneIndex: number }>): Promise<boolean> {
+  const plan = readPlan(scene.plan);
+  if (plan.split || scene.locked || scene.durationSeconds < 4) return false;
+  const halves = splitNarration(scene.narrationText);
+  if (!halves) return false;
+  const later = all.filter((s) => s.sceneIndex > scene.sceneIndex).sort((a, b) => b.sceneIndex - a.sceneIndex);
+  await prisma.$transaction(async (tx) => {
+    // One at a time from the end: (projectId, sceneIndex) is unique.
+    for (const s of later) await tx.scene.update({ where: { id: s.id }, data: { sceneIndex: s.sceneIndex + 1 } });
+    const voice = { voiceAudioUrl: null, wordTimings: Prisma.DbNull };
+    await tx.scene.update({
+      where: { id: scene.id },
+      data: { ...voice, narrationText: halves[0], durationSeconds: estimateSpeechSeconds(halves[0]), plan: asJson({ ...plan, split: true, prechecked: undefined }) },
+    });
+    await tx.scene.create({
+      data: {
+        projectId: scene.projectId,
+        sceneIndex: scene.sceneIndex + 1,
+        narrationText: halves[1],
+        durationSeconds: estimateSpeechSeconds(halves[1]),
+        visualPrompt: scene.visualPrompt,
+        stockQuery: scene.stockQuery,
+        visualSource: scene.visualSource,
+        plan: asJson({ ...plan, split: true, prechecked: undefined, soundChecked: false, rejected: [...(plan.rejected ?? []), ...(scene.clipKey ? [scene.clipKey] : [])] }),
+      },
+    });
+  });
+  return true;
 }

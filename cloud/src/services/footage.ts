@@ -6,6 +6,7 @@ import { errorMessage } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { FOOTAGE_ENGINE, FOOTAGE_EVENT_TYPE, type FootageSpec } from "./footageContract";
 import { generateGeminiJson, parseJsonText, type GeminiClient } from "./gemini";
+import { footageHint, isGameWorld, mergeSources } from "./gameFootage";
 import { dispatchRepositoryEvent } from "./renderDispatcher";
 import { listChannelUploads, searchCreativeCommons, type ResearchVideo } from "./videoResearch";
 
@@ -150,13 +151,13 @@ export interface FootageMatch {
 }
 
 /** Turn Gemini's answer into specs, dropping anything outside the videos or too short to use. */
-export function normalizeMatches(raw: z.infer<typeof MatchSchema>, scenes: SceneForFootage[], sources: FootageSource[]): FootageMatch[] {
+export function normalizeMatches(raw: z.infer<typeof MatchSchema>, scenes: SceneForFootage[], sources: FootageSource[], minFit = MIN_FIT): FootageMatch[] {
   const used = new Map<string, Array<[number, number]>>();
   const out: FootageMatch[] = [];
   for (const m of [...raw.scenes].sort((a, b) => b.fit - a.fit)) {
     const scene = scenes.find((s) => s.sceneIndex + 1 === Math.round(m.scene));
     const source = sources[Math.round(m.video) - 1];
-    if (!scene || !source || m.fit < MIN_FIT || out.some((o) => o.sceneId === scene.id)) continue;
+    if (!scene || !source || m.fit < minFit || out.some((o) => o.sceneId === scene.id)) continue;
     const duration = source.video.durationSeconds ?? 0;
     const start = Math.max(0, Math.min(m.start, duration));
     const want = Math.max(3, Math.min(20, scene.durationSeconds + 0.5));
@@ -180,14 +181,19 @@ export function normalizeMatches(raw: z.infer<typeof MatchSchema>, scenes: Scene
   return out;
 }
 
-export async function matchScenesToFootage(scenes: SceneForFootage[], sources: FootageSource[], client?: GeminiClient): Promise<FootageMatch[]> {
+/** Game channels: any gameplay beats a real-world clip, so a loosely fitting gameplay shot is still used. */
+export const GAME_MIN_FIT = 30;
+const GAME_RULE =
+  "This is a video game channel and these are gameplay videos: give EVERY scene a section. If nothing shows the scene's exact subject, pick the closest gameplay shot (driving, the city, action, the character) with fit 30-49 instead of leaving it out. Cut to a new shot for every scene; never reuse seconds.";
+
+export async function matchScenesToFootage(scenes: SceneForFootage[], sources: FootageSource[], client?: GeminiClient, options: { game?: boolean } = {}): Promise<FootageMatch[]> {
   const videos = sources.map((s, i) => `Video ${i + 1}: "${s.video.title}" (${Math.round(s.video.durationSeconds ?? 0)}s)`).join("\n");
   const list = scenes
     .map((s) => `Scene ${s.sceneIndex + 1} (${Math.round(s.durationSeconds) || 5}s): ${s.narrationText.trim()}${s.visualPrompt ? ` [picture idea: ${s.visualPrompt.trim().slice(0, 200)}]` : ""}`)
     .join("\n");
   const { value } = await generateGeminiJson({
     task: "Matching footage to scenes",
-    systemInstruction: SYSTEM,
+    systemInstruction: options.game ? `${SYSTEM}\n${GAME_RULE}` : SYSTEM,
     prompt: `Attached videos, in order:\n${videos}\n\nOur scenes:\n${list}`,
     parts: sources.map((s) => ({ fileData: { fileUri: `https://www.youtube.com/watch?v=${s.video.id}`, mimeType: "video/*" } })),
     config: { mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW },
@@ -195,7 +201,7 @@ export async function matchScenesToFootage(scenes: SceneForFootage[], sources: F
     parse: (text) => MatchSchema.parse(parseJsonText(text)),
     client,
   });
-  return normalizeMatches(value, scenes, sources);
+  return normalizeMatches(value, scenes, sources, options.game ? GAME_MIN_FIT : MIN_FIT);
 }
 
 /** FOOTAGE_WORKER=local: the footage worker runs on the operator's computer (home internet, browser cookies), so GitHub isn't started. */
@@ -209,9 +215,20 @@ export function footageEnabled(): boolean {
 }
 
 /** A scripted video whose scenes haven't been through the footage planner, and have no visual yet. */
-export function needsFootagePlan(scenes: Array<{ locked: boolean; imageUrl: string | null; videoClipUrl: string | null; aiClipEngine?: string | null }>): boolean {
-  if (!scenes.length || scenes.some((s) => s.aiClipEngine === FOOTAGE_ENGINE)) return false;
-  return scenes.some((s) => !s.locked && !s.imageUrl && !s.videoClipUrl && !s.aiClipEngine);
+type FootageScene = { locked: boolean; imageUrl: string | null; videoClipUrl: string | null; aiClipEngine?: string | null; aiClipStatus?: string | null };
+
+/**
+ * An empty scene the footage planner should look at: never planned, or footage the quality check
+ * threw out (engine FOOTAGE, status cleared) or a line it split in two, which need a new section.
+ */
+export function wantsFootage(s: FootageScene): boolean {
+  if (s.locked || s.imageUrl || s.videoClipUrl) return false;
+  return !s.aiClipEngine || (s.aiClipEngine === FOOTAGE_ENGINE && !s.aiClipStatus);
+}
+
+/** Each plan leaves every scene it looked at queued or marked "no footage", so it never loops. */
+export function needsFootagePlan(scenes: FootageScene[]): boolean {
+  return scenes.some(wantsFootage);
 }
 
 export interface FootagePlan {
@@ -228,14 +245,14 @@ export async function planFootage(projectId: string, now: Date = new Date(), cli
     select: {
       topic: true,
       title: true,
-      channel: { select: { id: true, youtubeChannelId: true } },
+      channel: { select: { id: true, youtubeChannelId: true, niche: true } },
       scenes: {
         orderBy: { sceneIndex: "asc" },
-        select: { id: true, sceneIndex: true, narrationText: true, visualPrompt: true, durationSeconds: true, locked: true, imageUrl: true, videoClipUrl: true, aiClipEngine: true },
+        select: { id: true, sceneIndex: true, narrationText: true, visualPrompt: true, durationSeconds: true, locked: true, imageUrl: true, videoClipUrl: true, aiClipEngine: true, aiClipStatus: true },
       },
     },
   });
-  const open = project.scenes.filter((s) => !s.locked && !s.imageUrl && !s.videoClipUrl && !s.aiClipEngine);
+  const open = project.scenes.filter(wantsFootage);
   const markNone = async (ids: string[], why: string) => {
     if (!ids.length) return;
     await prisma.scene.updateMany({
@@ -248,8 +265,11 @@ export async function planFootage(projectId: string, now: Date = new Date(), cli
   let sources: FootageSource[] = [];
   let matches: FootageMatch[] = [];
   try {
-    sources = await findFootageSources(project.channel, project.title?.trim() || project.topic, now);
-    if (sources.length) matches = await matchScenesToFootage(open, sources, client);
+    // The topic planner may already have chosen gameplay for this video (game channels, see gameFootage.ts).
+    const hinted = await footageHint(projectId).catch(() => [] as FootageSource[]);
+    const searched = hinted.length >= MAX_SOURCES ? [] : await findFootageSources(project.channel, project.title?.trim() || project.topic, now);
+    sources = mergeSources(hinted, searched);
+    if (sources.length) matches = await matchScenesToFootage(open, sources, client, { game: await isGameWorld(project.channel, now) });
   } catch (error) {
     await markNone(open.map((s) => s.id), `Footage search failed: ${errorMessage(error)}`);
     return { sources: sources.length, matched: 0, scenes: open.length, note: `footage search failed (${errorMessage(error).slice(0, 160)}); using stock footage` };

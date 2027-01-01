@@ -135,6 +135,12 @@ export interface ScriptRequest {
   growth?: string | null;
   /** Cap on body sections (scenes = hook + sections + CTA). Flow-only channels use it to save credits. */
   maxSections?: number;
+  /** Today's date, so the script talks about what is current (a game that is already out). */
+  today?: string;
+  /** The channel's latest titles: the new title must not reuse their wording or structure. */
+  recentTitles?: string[];
+  /** What the channel's picture is (see gameFootage.ts): the beats must describe things that picture can show. */
+  world?: "game" | "real" | "generated";
 }
 
 export interface GeneratedScript {
@@ -259,6 +265,17 @@ export function buildUserPrompt(req: ScriptRequest): string {
     FORMAT_BRIEF[req.format],
     `Narration language: ${req.language ?? "en"}.`,
     req.targetAudience?.trim() ? `Target audience: ${req.targetAudience.trim()}.` : "",
+    req.today ? `Today is ${req.today}. Talk about things as they are today (if the game is already out, it is out: no pre-release speculation).` : "",
+    req.world === "game"
+      ? "The picture is real gameplay footage of the game. Every beat must describe something a player can SEE in the game (a place, a vehicle, a character, an action, a menu), never real-world scenes, and its stockQuery/searchQueries must name that in-game thing."
+      : req.world === "generated"
+        ? "What works on this channel is AI-made or animated visuals: prefer visualMode \"generate\" with a vivid prompt for shots no real camera could film."
+        : req.world === "real"
+          ? "The picture is real-world camera footage: every beat must describe something a camera can film, and its search phrases must name it plainly."
+          : "",
+    req.recentTitles?.length
+      ? `Our latest titles (the new title must use a different wording and structure, not the same formula with a new word):\n${req.recentTitles.slice(0, 15).map((t) => `- ${t}`).join("\n")}`
+      : "",
     "Return only the JSON object described by the response schema.",
   ]
     .filter(Boolean)

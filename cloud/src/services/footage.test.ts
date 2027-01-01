@@ -5,6 +5,7 @@ const db = vi.hoisted(() => ({
   clipCreator: { findMany: vi.fn() },
   scene: { update: vi.fn(), updateMany: vi.fn(), count: vi.fn() },
   workerHeartbeat: { findUnique: vi.fn(), upsert: vi.fn() },
+  autopilotEvent: { findFirst: vi.fn(async () => null) },
 }));
 const research = vi.hoisted(() => ({ listChannelUploads: vi.fn(), searchCreativeCommons: vi.fn() }));
 const dispatcher = vi.hoisted(() => ({ dispatchRepositoryEvent: vi.fn(async () => undefined) }));
@@ -104,6 +105,12 @@ describe("normalizeMatches", () => {
     expect(out.map((m) => m.sceneId)).toEqual(["s0"]);
   });
 
+  it("keeps a loose gameplay fit on game channels", () => {
+    const raw = { scenes: [{ scene: 1, video: 1, start: 10, end: 15, fit: 35 }] };
+    expect(normalizeMatches(raw, [scene(0)], sources)).toEqual([]);
+    expect(normalizeMatches(raw, [scene(0)], sources, 30).map((m) => m.sceneId)).toEqual(["s0"]);
+  });
+
   it("keeps sections inside the video", () => {
     const out = normalizeMatches({ scenes: [{ scene: 1, video: 2, start: 58, end: 70, fit: 80 }] }, [scene(0, 4)], sources);
     expect(out[0].spec).toMatchObject({ start: 58, end: 60, license: "permission" });
@@ -112,9 +119,11 @@ describe("normalizeMatches", () => {
 
 describe("needsFootagePlan", () => {
   const empty = { locked: false, imageUrl: null, videoClipUrl: null, aiClipEngine: null };
-  it("plans a scripted video once, while it has empty scenes", () => {
+  it("plans empty scenes once, and again only for scenes the quality check sent back", () => {
     expect(needsFootagePlan([empty])).toBe(true);
-    expect(needsFootagePlan([empty, { ...empty, aiClipEngine: "FOOTAGE" }])).toBe(false);
+    expect(needsFootagePlan([{ ...empty, aiClipEngine: "FOOTAGE", aiClipStatus: "FAILED" }, { ...empty, aiClipEngine: "FOOTAGE", aiClipStatus: "QUEUED" }])).toBe(false);
+    expect(needsFootagePlan([{ ...empty, aiClipEngine: "FOOTAGE", aiClipStatus: null }])).toBe(true);
+    expect(needsFootagePlan([{ ...empty, aiClipEngine: "FLOW" }])).toBe(false);
     expect(needsFootagePlan([{ ...empty, imageUrl: "x" }])).toBe(false);
     expect(needsFootagePlan([])).toBe(false);
   });
@@ -159,6 +168,24 @@ describe("planFootage", () => {
     expect(parseFootageSpec(queued.data.aiClipPrompt)).toMatchObject({ videoId: "aaaaaaaaaaa", license: "permission", credit: "Gamer (https://youtube.com/@gamer)" });
     expect(db.scene.updateMany).toHaveBeenCalledWith({ where: { id: { in: ["s1"] } }, data: expect.objectContaining({ aiClipEngine: "FOOTAGE", aiClipStatus: "FAILED" }) });
     expect(dispatcher.dispatchRepositoryEvent).toHaveBeenCalledWith("footage-video", {});
+  });
+
+  it("uses the gameplay the topic planner chose, and asks for a shot in every scene on a game channel", async () => {
+    db.videoProject.findUniqueOrThrow.mockResolvedValue({ ...project([open(0)]), channel: { id: "c1", youtubeChannelId: "UCours", niche: "GTA 6" } });
+    db.autopilotEvent.findFirst.mockResolvedValueOnce({
+      message: JSON.stringify([{ license: "cc-by", credit: "Chosen (link)", video: { id: "ccccccccccc", title: "GTA 6 night drive", channel: "Chosen", channelId: "UCc", durationSeconds: 900, tags: [] } }]),
+    } as never);
+    db.clipCreator.findMany.mockResolvedValue([]);
+    research.searchCreativeCommons.mockResolvedValue([]);
+    const generateContent = vi.fn(async () => reply([{ scene: 1, video: 1, start: 30, end: 35, fit: 40 }]));
+
+    const plan = await planFootage("p1", NOW, { models: { generateContent } } as never);
+
+    expect(plan).toMatchObject({ sources: 1, matched: 1 });
+    const call = (generateContent.mock.calls[0] as unknown as [{ contents: unknown; config: { systemInstruction: string } }])[0];
+    expect(JSON.stringify(call.contents)).toContain("watch?v=ccccccccccc");
+    expect(call.config.systemInstruction).toContain("give EVERY scene a section");
+    expect(parseFootageSpec(db.scene.update.mock.calls[0][0].data.aiClipPrompt)).toMatchObject({ videoId: "ccccccccccc", credit: "Chosen (link)" });
   });
 
   it("marks every scene for stock footage when nothing on the topic may be used", async () => {

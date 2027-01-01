@@ -24,6 +24,8 @@ vi.mock("./overdue", () => ({ rescheduleOverdue: vi.fn(async () => 0) }));
 vi.mock("./stuck", () => ({ autoTrashStale: vi.fn(async () => []) }));
 vi.mock("./clipAutopilot", () => ({ autoClipStep: vi.fn(async () => null) }));
 vi.mock("./trendRadar", () => ({ runTrendRadar: vi.fn(async () => 0), latestTrendBrief: vi.fn(async () => null) }));
+vi.mock("./gameFootage", () => ({ isGameWorld: vi.fn(async () => false), findGameplayLibrary: vi.fn(async () => []), footageMenu: vi.fn(() => []), rememberFootage: vi.fn(async () => {}) }));
+vi.mock("./viewerRequests", () => ({ nextViewerRequest: vi.fn(async () => null), markRequestPlanned: vi.fn(async () => {}), releaseRequests: vi.fn(async () => {}), runViewerRequests: vi.fn(async () => ({ found: 0, answered: 0 })) }));
 vi.mock("./campaignScout", () => ({ remindCampaignSubmit: vi.fn(async () => false), runCampaignScout: vi.fn(async () => null) }));
 vi.mock("./healthAlerts", () => ({ recordAutopilotHeartbeat: vi.fn(async () => {}), runHealthCheck: vi.fn(async () => null) }));
 vi.mock("./officer", () => ({ runOfficer: vi.fn(async () => ({ resolved: [], open: [] })) }));

@@ -33,6 +33,8 @@ export const ScenePlanSchema = z.object({
   soundChecked: z.boolean().optional(),
   /** The clip (URL) the pre-render check approved for this scene. */
   prechecked: z.string().optional(),
+  /** The quality check split this scene's line over two clips; it is not split again. */
+  split: z.boolean().optional(),
 });
 
 export type ScenePlan = z.infer<typeof ScenePlanSchema>;

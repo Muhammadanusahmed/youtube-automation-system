@@ -50,11 +50,18 @@ describe("runTrendRadar", () => {
     db.channel.findMany.mockResolvedValue([{ id: "c1", name: "decibel player", niche: "GTA 6", language: "en", defaultFormat: "SHORT", targetAudience: null, oauthRefreshTokenEnc: "x", youtubeChannelId: "UCours" }]);
     db.videoProject.findMany.mockResolvedValue([{ title: "GTA 6 Police AI", topic: "t", viewCount: 520 }, { title: "b", topic: "t", viewCount: 90 }, { title: "c", topic: "t", viewCount: 80 }]);
     const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("chart=mostPopular"))
+        return json({
+          items: [
+            { id: "m1", snippet: { title: "Minecraft castle build", channelId: "UCm", channelTitle: "M", publishedAt: "2026-12-30T12:00:00Z" }, statistics: { viewCount: "900000", likeCount: "30000" } },
+            { id: "m2", snippet: { title: "GTA 6 secret mission found", channelId: "UCg", channelTitle: "G", publishedAt: "2026-12-30T12:00:00Z" }, statistics: { viewCount: "400000" } },
+          ],
+        });
       if (url.includes("/search?")) return json({ items: [{ id: { videoId: "aaaaaaaaaaa" } }, { id: { videoId: "ooooooooooo" } }] });
       if (url.includes("/videos?"))
         return json({
           items: [
-            { id: "aaaaaaaaaaa", snippet: { title: "GTA 6 map leak", channelId: "UCx", channelTitle: "X", publishedAt: "2026-12-24T12:00:00Z" }, statistics: { viewCount: "50000" }, contentDetails: { duration: "PT45S" } },
+            { id: "aaaaaaaaaaa", snippet: { title: "GTA 6 map leak", channelId: "UCx", channelTitle: "X", publishedAt: "2026-12-24T12:00:00Z" }, statistics: { viewCount: "50000", likeCount: "4000", commentCount: "1000" }, contentDetails: { duration: "PT45S" } },
             { id: "ooooooooooo", snippet: { title: "our own", channelId: "UCours", channelTitle: "us", publishedAt: "2026-12-24T12:00:00Z" }, statistics: { viewCount: "9" } },
           ],
         });
@@ -66,7 +73,10 @@ describe("runTrendRadar", () => {
 
     expect(await runTrendRadar(NOW, { models: { generateContent } } as never)).toBe(1);
     const prompt = (generateContent.mock.calls[0] as unknown as [{ contents: string }])[0].contents;
-    expect(prompt).toContain('"GTA 6 map leak" by X: 50000/day, 25x subs, 45s');
+    expect(prompt).toContain('"GTA 6 map leak" by X: 50000/day, 25x subs, 10% likes+comments, 45s');
+    // YouTube's own Trending in Gaming chart, videos about our game first.
+    expect(prompt).toContain("What YouTube's algorithm is pushing right now");
+    expect(prompt.indexOf("GTA 6 secret mission found")).toBeLessThan(prompt.indexOf("Minecraft castle build"));
     expect(prompt).not.toContain("our own");
     expect(prompt).toContain('"GTA 6 Police AI": 520 views');
     expect(String(fetchMock.mock.calls[0][0])).toContain("videoDuration=short");

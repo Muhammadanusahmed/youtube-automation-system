@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
   videoProject: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn() },
-  scene: { update: vi.fn() },
+  scene: { update: vi.fn(), create: vi.fn() },
 }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const transaction = vi.hoisted(() => (fn: (tx: unknown) => unknown) => fn(db));
+vi.mock("@/lib/prisma", () => ({ prisma: { ...db, $transaction: transaction } }));
 
 import type { GeminiClient } from "./gemini";
-import { precheckProject, qualityGateApplies, reviewRenderedProject, ruleProblems, sceneTimeline, scenesToPrecheck } from "./qualityGate";
+import { precheckProject, qualityGateApplies, reviewRenderedProject, ruleProblems, sceneTimeline, scenesToPrecheck, splitNarration } from "./qualityGate";
 
 const scene = (i: number, extra: object = {}) => ({
   id: `s${i}`,
@@ -92,10 +93,29 @@ describe("review after render", () => {
   });
 
   it("keeps a video that still fails after the last round for the operator, unpublished", async () => {
-    db.videoProject.findUnique.mockResolvedValue(project({ qualityRounds: 2 }));
+    db.videoProject.findUnique.mockResolvedValue(project({ qualityRounds: 3 }));
     const r = await reviewRenderedProject("p1", { client: gemini({ score: 40, summary: "Weak.", problems: [], badScenes: [{ index: 1, problem: "x" }] }) });
     expect(r).toMatchObject({ passed: false, gaveUp: true });
     expect(db.videoProject.update.mock.calls[0][0].data).toMatchObject({ qualityScore: 40, lastError: expect.stringContaining("Not published") });
     expect(db.scene.update).not.toHaveBeenCalled();
+  });
+
+  it("splits a line whose one clip drags over two clips, instead of only swapping the clip", async () => {
+    const long = scene(1, { projectId: "p1", durationSeconds: 6, narrationText: "The cops in this game react in seconds, and they remember your car for days." });
+    db.videoProject.findUnique.mockResolvedValue(project({ scenes: [scene(0), long, scene(2)] }));
+    const r = await reviewRenderedProject("p1", { client: gemini({ score: 58, summary: "Slow middle.", problems: [], badScenes: [{ index: 1, problem: "one shot for too long", fix: "split" }] }) });
+    expect(r).toMatchObject({ passed: false, redo: [1] });
+    const updates = db.scene.update.mock.calls.map((c) => c[0]);
+    expect(updates[0]).toMatchObject({ where: { id: "s2" }, data: { sceneIndex: 3 } });
+    expect(updates[1]).toMatchObject({ where: { id: "s1" }, data: { narrationText: "The cops in this game react in seconds,", voiceAudioUrl: null, plan: { split: true } } });
+    expect(db.scene.create.mock.calls[0][0].data).toMatchObject({ projectId: "p1", sceneIndex: 2, narrationText: "and they remember your car for days.", plan: { split: true, rejected: ["pexels:1"] } });
+  });
+});
+
+describe("splitNarration", () => {
+  it("cuts at a comma near the middle, else at the middle word, and leaves short lines alone", () => {
+    expect(splitNarration("one two three four, five six seven eight")).toEqual(["one two three four,", "five six seven eight"]);
+    expect(splitNarration("one two three four five six seven eight")).toEqual(["one two three four", "five six seven eight"]);
+    expect(splitNarration("too short to split")).toBeNull();
   });
 });

@@ -12,6 +12,7 @@ import { DEFAULT_VOICE, synthesizeSpeech } from "./ttsGenerator";
 import { voiceForLanguage } from "@/lib/voices";
 import { canvasFor, findStockVisual, generatePollinationsImage, stockConfigured } from "./visualFetcher";
 import { footagePending } from "./footageContract";
+import { channelWorld } from "./gameFootage";
 import { aiClipAllowed } from "./aiClipBudget";
 import { bannedClips, recordClipUse } from "./clipHistory";
 import { flowWorkerStatus } from "./flowWorker";
@@ -119,7 +120,16 @@ export async function generateProjectScript(projectId: string) {
     throw new PipelineError("LOCKED", "Unlock every scene before regenerating the whole script.");
   }
 
+  const recent = await prisma.videoProject.findMany({
+    where: { channelId: project.channelId, id: { not: project.id }, title: { not: null } },
+    orderBy: { createdAt: "desc" },
+    take: 15,
+    select: { title: true },
+  });
   const result = await generateScript({
+    today: new Date().toISOString().slice(0, 10),
+    recentTitles: recent.map((p) => p.title!).filter(Boolean),
+    world: await channelWorld(project.channel),
     topic: project.topic,
     niche: project.channel.niche,
     format: project.format,
@@ -419,15 +429,27 @@ function generateData(scene: LoadedScene, plan: ReturnType<typeof readPlan>): Pr
  *   6. give up (NoVideoError): the autopilot then moves the slot to a new topic.
  * Returns null when nothing changed yet (the scene waits for its generated clip).
  */
+/** The footage planner found no gameplay for this scene (not a download that failed or ran late). */
+export function gameplayMissing(scene: { aiClipEngine?: string | null; aiClipStatus?: string | null; aiClipError?: string | null }): boolean {
+  return scene.aiClipEngine === "FOOTAGE" && scene.aiClipStatus === AiClipStatus.FAILED && /fit this scene|No footage we may use/.test(scene.aiClipError ?? "");
+}
+
 async function fillRealVideo(scene: LoadedScene, request: VisualRequest): Promise<Prisma.SceneUpdateInput | null> {
   const { project } = scene;
+  // Game channels: a real-world stock clip or an AI clip under a game topic makes viewers swipe
+  // away, so a scene with no gameplay sends the video to a new topic instead (the operator's own
+  // search phrase still goes to the libraries).
+  const game = (await channelWorld({ id: project.channelId, niche: project.channel.niche ?? null })) === "game";
+  if (game && gameplayMissing(scene) && !request.stockQuery?.trim()) {
+    throw new NoVideoError(`No gameplay fits scene ${scene.sceneIndex + 1}, and a real-world clip would not match a game video.`);
+  }
   const canvas = canvasFor(project.format);
   const topic = project.title?.trim() || project.topic;
   let plan = readPlan(scene.plan);
   if (generatingClip(scene)) return null;
   const flowGaveUp = scene.aiClipEngine === "FLOW" && !scene.videoClipUrl;
 
-  if (plan.visualMode === "generate" && !plan.generated && !request.stockQuery?.trim() && (await canGenerate(project.id))) {
+  if (!game && plan.visualMode === "generate" && !plan.generated && !request.stockQuery?.trim() && (await canGenerate(project.id))) {
     return generateData(scene, plan);
   }
 
@@ -457,7 +479,7 @@ async function fillRealVideo(scene: LoadedScene, request: VisualRequest): Promis
     tried.push(...fresh);
   }
 
-  if (!plan.generated && !flowGaveUp && (await canGenerate(project.id))) return generateData(scene, plan);
+  if (!game && !plan.generated && !flowGaveUp && (await canGenerate(project.id))) return generateData(scene, plan);
 
   if ((plan.rewrites ?? 0) < 2) {
     const rewritten = await rewriteNarration({ topic, narration: scene.narrationText, language: project.channel.language, tried });

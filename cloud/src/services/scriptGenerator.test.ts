@@ -4,6 +4,7 @@ import {
   GEMINI_RESPONSE_SCHEMA,
   buildChapters,
   buildSystemInstruction,
+  buildUserPrompt,
   estimateSpeechSeconds,
   generateScript,
   parseScriptResponse,
@@ -83,6 +84,27 @@ describe("parseScriptResponse", () => {
     expect(parsed.tags).toContain("bnight/b");
     const counted = parsed.tags.reduce((n, t, i) => n + t.length + (t.includes(" ") ? 2 : 0) + (i ? 1 : 0), 0);
     expect(counted).toBeLessThanOrEqual(500);
+  });
+});
+
+describe("buildUserPrompt", () => {
+  it("describes the channel's picture, today's facts and a fresh title formula", () => {
+    const prompt = buildUserPrompt({
+      topic: "GTA 6 cops react in seconds",
+      niche: "GTA 6",
+      format: "SHORT",
+      today: "2027-01-01",
+      world: "game",
+      recentTitles: ["GTA 6 vs GTA 5: The Exact Water Upgrade"],
+    });
+    expect(prompt).toContain("Today is 2027-01-01");
+    expect(prompt).toContain("something a player can SEE in the game");
+    expect(prompt).toContain("- GTA 6 vs GTA 5: The Exact Water Upgrade");
+    expect(buildUserPrompt({ topic: "Deep sea", niche: "Ocean facts", format: "SHORT", world: "real" })).toContain("a camera can film");
+    expect(buildUserPrompt({ topic: "Dragons", niche: "AI stories", format: "SHORT", world: "generated" })).toContain('prefer visualMode "generate"');
+    const plain = buildUserPrompt({ topic: "Budgeting", niche: "Finance", format: "SHORT" });
+    expect(plain).not.toContain("SEE in the game");
+    expect(plain).not.toContain("latest titles");
   });
 });
 

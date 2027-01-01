@@ -19,6 +19,9 @@ import { autoClipStep } from "./clipAutopilot";
 import { remindCampaignSubmit, runCampaignScout } from "./campaignScout";
 import { latestTrendBrief, runTrendRadar } from "./trendRadar";
 import { topicGuard } from "./topicGuard";
+import { findGameplayLibrary, footageMenu, isGameWorld, rememberFootage } from "./gameFootage";
+import { markRequestPlanned, nextViewerRequest, releaseRequests, runViewerRequests, type ViewerRequest } from "./viewerRequests";
+import type { FootageSource } from "./footage";
 import { footageEnabled, needsFootagePlan, nudgeFootageWorker, planFootage } from "./footage";
 import { footagePending } from "./footageContract";
 import { findVideoToAutoPublish, publishRenderedProject } from "./publish";
@@ -345,14 +348,31 @@ async function findSlotsToPlan(channels: AutopilotChannel[], now: Date) {
   return due.sort((a, b) => a.slot.getTime() - b.slot.getTime());
 }
 
-async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promise<{ topic: string; source: string }> {
+interface PlannedTopic {
+  topic: string;
+  source: string;
+  footage: FootageSource[];
+  viewer?: { eventId: string; request: ViewerRequest };
+}
+
+/** Save what the new project was planned from: the gameplay chosen for it, the viewer request it answers. */
+async function rememberPlan(projectId: string, channelId: string, plan: PlannedTopic): Promise<void> {
+  await rememberFootage(projectId, channelId, plan.footage);
+  if (plan.viewer) await markRequestPlanned(plan.viewer.eventId, plan.viewer.request, projectId);
+}
+
+async function nextTopic(
+  channel: AutopilotChannel & { youtubeChannelId?: string | null },
+  avoid: string[] = [],
+  now: Date = new Date(),
+): Promise<PlannedTopic> {
   const backlog = (channel.topicBacklog ?? "").split("\n").map((t) => t.trim());
   const index = backlog.findIndex(Boolean);
   if (index >= 0) {
     const topic = backlog[index];
     const rest = backlog.filter((_, i) => i !== index).join("\n").trim();
     await prisma.channel.update({ where: { id: channel.id }, data: { topicBacklog: rest || null } });
-    return { topic, source: "your topic backlog" };
+    return { topic, source: "your topic backlog", footage: [] };
   }
   const recent = await prisma.videoProject.findMany({
     where: { channelId: channel.id },
@@ -361,7 +381,17 @@ async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promi
     select: { topic: true, title: true, createdAt: true, publishedAt: true, viewCount: true },
   });
   const guard = topicGuard(recent, channel.niche);
+  // A viewer asked for a video in the comments: that comes first (most liked request first).
+  const viewer = (await nextViewerRequest(channel.id, now).catch(() => null)) ?? undefined;
+  // Game channels: find gameplay first, and pick a topic that footage can show.
+  const library =
+    footageEnabled() && (await isGameWorld(channel, now))
+      ? await findGameplayLibrary({ id: channel.id, niche: channel.niche, youtubeChannelId: channel.youtubeChannelId ?? null }, now).catch(() => [] as FootageSource[])
+      : [];
   const request = {
+    today: now.toISOString().slice(0, 10),
+    footage: library.length ? footageMenu(library) : undefined,
+    viewerRequest: viewer?.request.request,
     niche: channel.niche,
     targetAudience: channel.targetAudience,
     language: channel.language,
@@ -370,17 +400,20 @@ async function nextTopic(channel: AutopilotChannel, avoid: string[] = []): Promi
     performanceNotes: channel.learnFromAnalytics ? channel.performanceNotes : null,
     growth: growthBrief("topic", channel.growthGoal, channel.mastermind ? channel.mastermindNotes : null),
     trends: await latestTrendBrief(channel.id).catch(() => null),
-    tiredWords: guard.tired,
+    tiredWords: viewer ? [] : guard.tired,
     winners: guard.winners,
-    experiment: guard.experiment,
+    experiment: viewer ? false : guard.experiment,
     recentTopics: [...avoid, ...recent.flatMap((p) => [p.title, p.topic].filter((t): t is string => Boolean(t)))],
   };
   // Gemini gets a second round when it keeps reaching for a banned subject.
-  const { topic } = await proposeTopic(request).catch((error) => {
-    if (/overdone subject/.test(errorMessage(error))) return proposeTopic(request);
+  const { topic, footage } = await proposeTopic(request).catch((error) => {
+    if (/overdone subject|which gameplay/.test(errorMessage(error))) return proposeTopic(request);
     throw error;
   });
-  return { topic, source: guard.experiment ? "Gemini (experiment: a new subject)" : "Gemini" };
+  const chosen = (footage ?? []).map((n) => library[n - 1]).filter((s): s is FootageSource => Boolean(s));
+  const base = viewer ? `a viewer's comment (${viewer.request.author || "viewer"}: "${viewer.request.request}")` : guard.experiment ? "Gemini (experiment: a new subject)" : "Gemini";
+  const source = `${base}${chosen.length ? `, shown with ${chosen.length} gameplay video${chosen.length === 1 ? "" : "s"}` : ""}`;
+  return { topic, source, footage: chosen, viewer };
 }
 
 /**
@@ -393,12 +426,15 @@ async function switchTopic(project: WorkProject, channel: AutopilotChannel): Pro
     throw new Error(`No real video found for ${MAX_TOPIC_SWITCHES + 1} topics in a row; add allowed creators (Clips, Creators) or a stock video key, or pick a topic by hand.`);
   }
   const old = project.title ?? project.topic;
-  const { topic, source } = await nextTopic(channel, [project.topic, project.title].filter((t): t is string => Boolean(t)));
+  await releaseRequests(project.id, channel.id).catch(() => undefined);
+  const plan = await nextTopic(channel, [project.topic, project.title].filter((t): t is string => Boolean(t)));
+  const { topic, source } = plan;
   await prisma.scene.deleteMany({ where: { projectId: project.id } });
   await prisma.videoProject.update({
     where: { id: project.id },
     data: { topic, title: null, description: null, tags: [], script: Prisma.DbNull, status: ProjectStatus.DRAFT, labsAppliedAt: null, lastError: null },
   });
+  await rememberPlan(project.id, channel.id, plan);
   const message = `"${old}": no real video found for every scene, so the slot moves to a new topic from ${source}: "${topic}" (switch ${switches + 1} of ${MAX_TOPIC_SWITCHES}).`;
   await log("info", "topicswitch", message, { projectId: project.id, channelId: channel.id });
   return message;
@@ -466,6 +502,7 @@ export async function autopilotTick(now: Date = new Date()): Promise<TickResult>
   await runCampaignScout(now).catch((error) => console.error("Campaign scout failed", error));
   // Once a day: what wins in each channel's niche right now, for the topic planner.
   await runTrendRadar(now).catch((error) => console.error("Trend radar failed", error));
+  await runViewerRequests(now).catch((error) => console.error("Viewer requests failed", error));
   // Footage waiting with no worker on it: start the footage worker again.
   await nudgeFootageWorker(now).catch((error) => console.error("Footage worker nudge failed", error));
   const result = await tick(now);
@@ -838,7 +875,8 @@ async function tick(now: Date): Promise<TickResult> {
   const failures: string[] = [];
   for (const { channel, slot } of due) {
     try {
-      const { topic, source } = await nextTopic(channel);
+      const plan = await nextTopic(channel, [], now);
+      const { topic, source } = plan;
       const project = await prisma.videoProject.create({
         data: {
           channelId: channel.id,
@@ -849,6 +887,7 @@ async function tick(now: Date): Promise<TickResult> {
           autopilot: true,
         },
       });
+      await rememberPlan(project.id, channel.id, plan);
       const message = `Planned "${topic}" (from ${source}) for ${formatSlot(slot, channel.postingTimezone)} on ${channel.name}.`;
       await log("info", "planned", message, { channelId: channel.id, projectId: project.id });
       return { action: "planned", message, more: true, swept, channelId: channel.id, projectId: project.id };
@@ -886,7 +925,8 @@ export async function createVideoNow(channelId: string, now: Date = new Date(), 
   } else {
     slot = firstFreeSlotPerDay(channel, taken.map((p) => p.scheduledFor!), dailyVideoLimit(), now);
   }
-  const { topic, source } = await nextTopic(channel);
+  const plan = await nextTopic(channel, [], now);
+  const { topic, source } = plan;
   const project = await prisma.videoProject.create({
     data: {
       channelId,
@@ -897,6 +937,7 @@ export async function createVideoNow(channelId: string, now: Date = new Date(), 
       autopilot: channel.autopilot,
     },
   });
+  await rememberPlan(project.id, channelId, plan);
   const when = slot ? `for ${formatSlot(slot, channel.postingTimezone)}` : "to publish once rendered";
   await log("info", "planned", `Created "${topic}" (from ${source}) ${when} on ${channel.name}, on request.`, { channelId, projectId: project.id });
   return { projectId: project.id, topic, autopilot: channel.autopilot, slot };
@@ -909,6 +950,9 @@ export async function createVideosAhead(channelId: string, count: number, now: D
   return created;
 }
 
+/** Bookkeeping rows (data for other steps, not activity) stay out of the feed. */
+const DATA_ACTIONS = ["footagehint", "visualworld", "viewerrequest"];
+
 export async function recentAutopilotEvents(limit = 12) {
-  return prisma.autopilotEvent.findMany({ orderBy: { createdAt: "desc" }, take: limit });
+  return prisma.autopilotEvent.findMany({ where: { action: { notIn: DATA_ACTIONS } }, orderBy: { createdAt: "desc" }, take: limit });
 }

@@ -326,6 +326,23 @@ describe("video only", () => {
     expect(rewrite.rewriteSearchQueries).not.toHaveBeenCalled();
   });
 
+  it("moves a game video to a new topic when no gameplay fits a scene, instead of a real-world clip", async () => {
+    const game = { ...scene, aiClipEngine: "FOOTAGE", aiClipStatus: "FAILED", aiClipError: "None of the videos fit this scene.", project: { ...scene.project, channel: { language: "en", niche: "GTA 6" } } };
+    db.scene.findUnique.mockResolvedValue(game);
+    await expect(regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true })).rejects.toThrow(/No gameplay fits scene 1/);
+    expect(library.findSceneClip).not.toHaveBeenCalled();
+  });
+
+  it("lets a game video fall back to stock only when the footage download failed, never to an AI clip", async () => {
+    const game = { ...scene, plan: { visualMode: "generate" }, aiClipEngine: "FOOTAGE", aiClipStatus: "FAILED", aiClipError: "yt-dlp: download timed out", project: { ...scene.project, channel: { language: "en", niche: "GTA 6" } } };
+    db.scene.findUnique.mockResolvedValue(game);
+    flow.flowWorkerStatus.mockResolvedValue({ ready: true });
+    library.findSceneClip.mockResolvedValue({ clip, query: "miami neon night", errors: [], calls: 6 });
+    await regenerateSceneVisual("scene_0", { source: "PEXELS", videoOnly: true });
+    expect(flow.flowWorkerStatus).not.toHaveBeenCalled();
+    expect(db.scene.update.mock.calls.at(-1)![0].data).toMatchObject({ clipKey: "pexels:7" });
+  });
+
   it("tells the autopilot when a scene has no video", async () => {
     library.findSceneClip.mockResolvedValue(none);
     rewrite.rewriteSearchQueries.mockResolvedValue(["x"]);
